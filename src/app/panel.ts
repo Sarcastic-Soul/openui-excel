@@ -4,6 +4,7 @@
  * Used as-is inside Excel and beside the preview grid.
  */
 import type { ActionEvent, OpenUIError } from "@openuidev/lang-core";
+import pencil from "@phosphor-icons/core/assets/regular/pencil-simple.svg?raw";
 import paperPlane from "@phosphor-icons/core/assets/regular/paper-plane-right.svg?raw";
 import play from "@phosphor-icons/core/assets/regular/play.svg?raw";
 import stop from "@phosphor-icons/core/assets/regular/stop.svg?raw";
@@ -15,6 +16,8 @@ export interface Program {
   id: string;
   title: string;
   source: string;
+  /** A saved follow-up in edit mode: only the statements that change (demo/patches/<id>.oui). */
+  patch?: string;
 }
 
 const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
@@ -44,6 +47,7 @@ export function mountPanel(root: HTMLElement, options: PanelOptions): Session {
       <div class="row">
         <button class="primary" data-testid="replay">${play}<span>Replay</span></button>
         <button data-testid="stop">${stop}<span>Stop</span></button>
+        <button data-testid="replay-edit" disabled title="Stream this program's saved follow-up: only changed statements, merged into the sheet in place">${pencil}<span>Follow-up</span></button>
         <label class="speed">Speed <select data-testid="speed"><option value="slow">slow</option><option value="normal" selected>normal</option><option value="fast">fast</option></select></label>
       </div>
     </section>
@@ -51,7 +55,10 @@ export function mountPanel(root: HTMLElement, options: PanelOptions): Session {
       <h2>Ask the model</h2>
       <p class="hint" data-testid="live-hint">Checking the local server…</p>
       <textarea data-testid="prompt" rows="3" placeholder="A loan calculator with amount, rate and years as inputs, a yearly balance chart and a payment table"></textarea>
-      <div class="row"><button class="primary" data-testid="ask" disabled>${paperPlane}<span>Generate</span></button></div>
+      <div class="row">
+        <button class="primary" data-testid="ask" disabled>${paperPlane}<span>Generate</span></button>
+        <label class="check"><input type="checkbox" data-testid="edit-mode" disabled> Edit the current sheet</label>
+      </div>
     </section>
     <section>
       <h2>Actions <span class="count" data-testid="event-count">0</span></h2>
@@ -79,6 +86,7 @@ export function mountPanel(root: HTMLElement, options: PanelOptions): Session {
     status.title = detail ?? "";
     if (s === "error" && detail) showError(detail);
     if (s === "done" || s === "error" || s === "idle") ($("ask") as HTMLButtonElement).disabled = !liveReady;
+    if (s !== "streaming") refreshEdit();
   };
 
   const showError = (message: string) => {
@@ -97,7 +105,7 @@ export function mountPanel(root: HTMLElement, options: PanelOptions): Session {
         const li = document.createElement("li");
         const detail = e.type === "open_url" ? String((e.params as { url?: string })?.url ?? "") : e.humanFriendlyMessage;
         li.innerHTML = `<b>${esc(e.type)}</b> <span>${esc(detail ?? "")}</span>${e.formName ? ` <em>form ${esc(e.formName)}</em>` : ""}`;
-        if (e.type === "open_url") window.open(String((e.params as { url?: string })?.url ?? ""), "_blank", "noopener");
+        if (e.type === "open_url") openUrl(String((e.params as { url?: string })?.url ?? ""));
         if (e.type === "continue_conversation" && session.canFollowUp && liveReady) {
           const b = document.createElement("button");
           b.textContent = "Send to model";
@@ -140,6 +148,21 @@ export function mountPanel(root: HTMLElement, options: PanelOptions): Session {
     void session.replay(program.source, speed);
   };
   $("replay").addEventListener("click", () => replay());
+  const current = () => options.programs.find((p) => p.id === ($("program") as HTMLSelectElement).value);
+  /** Follow-ups need a program on the sheet; the saved one only for the program it belongs to. */
+  const refreshEdit = () => {
+    const ready = !!session.program;
+    ($("replay-edit") as HTMLButtonElement).disabled = !(ready && current()?.patch && session.program.length > 0);
+    ($("edit-mode") as HTMLInputElement).disabled = !(ready && liveReady);
+  };
+  $("program").addEventListener("change", refreshEdit);
+  $("replay-edit").addEventListener("click", () => {
+    const patch = current()?.patch;
+    if (!patch) return;
+    const speed = options.speed ?? speeds[($("speed") as HTMLSelectElement).value as keyof typeof speeds];
+    ($("replay-edit") as HTMLButtonElement).disabled = true;
+    void session.replayEdit(patch, speed);
+  });
   $("stop").addEventListener("click", () => session.stop());
 
   let liveReady = false;
@@ -159,9 +182,31 @@ export function mountPanel(root: HTMLElement, options: PanelOptions): Session {
     const prompt = ($("prompt") as HTMLTextAreaElement).value.trim();
     if (!prompt || !liveReady) return;
     ($("ask") as HTMLButtonElement).disabled = true;
-    void session.live(prompt);
+    void session.live(prompt, { edit: ($("edit-mode") as HTMLInputElement).checked });
   });
 
   if (options.autoplay) replay(options.autoplay);
   return session;
+}
+
+/** The URL as a safe http(s) link, or null (javascript:, data:, file: and the rest are refused). */
+export function safeUrl(raw: string): string | null {
+  try {
+    const url = new URL(raw);
+    return url.protocol === "https:" || url.protocol === "http:" ? url.href : null;
+  } catch {
+    return null;
+  }
+}
+
+/** @OpenUrl: only http(s); in Office, through the host's browser window. */
+function openUrl(raw: string): void {
+  const url = safeUrl(raw);
+  if (!url) {
+    console.warn("OpenUI: refused to open a non-http(s) URL", raw);
+    return;
+  }
+  const office = (globalThis as { Office?: typeof Office }).Office;
+  if (office?.context?.ui?.openBrowserWindow) office.context.ui.openBrowserWindow(url);
+  else window.open(url, "_blank", "noopener,noreferrer");
 }

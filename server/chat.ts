@@ -1,9 +1,12 @@
 /**
  * Live mode: a Vite dev-server plugin that answers POST /api/chat by streaming a chat completion
- * from OpenUI Gateway (OpenAI-compatible) as plain text. The key is read from ../app/.env into
- * this server process only. It is never sent to the browser, logged, or written anywhere.
+ * from OpenUI Gateway (OpenAI-compatible) as plain text.
  *
- * A small per-day counter in .scratch/ caps real model calls (the buildathon allows 5 per day).
+ * The key is THESYS_API_KEY, from the environment or from a gitignored .env in this folder
+ * (OPENUI_EXCEL_ENV may point at another env file). It stays in this server process: it is never
+ * sent to the browser, logged, or written anywhere.
+ *
+ * A small per-day counter in .scratch/ caps real model calls (OPENUI_EXCEL_DAILY_LIMIT, default 5).
  */
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
@@ -17,7 +20,8 @@ const DAILY_LIMIT = Number(process.env.OPENUI_EXCEL_DAILY_LIMIT ?? 5);
 const COUNTER = resolve(process.cwd(), ".scratch/live-calls.json");
 
 function readKey(root: string): string | null {
-  const path = process.env.OPENUI_EXCEL_ENV ?? resolve(root, "../app/.env");
+  if (process.env.THESYS_API_KEY) return process.env.THESYS_API_KEY;
+  const path = process.env.OPENUI_EXCEL_ENV ?? resolve(root, ".env");
   if (!existsSync(path)) return null;
   return parse(readFileSync(path)).THESYS_API_KEY || null;
 }
@@ -65,8 +69,8 @@ export function chatPlugin(): Plugin {
 
   async function handle(req: IncomingMessage, res: ServerResponse) {
     if (req.method !== "POST") return json(res, 405, { error: { message: "POST only" } });
-    if (!key) return json(res, 503, { error: { message: "Live mode is off: no THESYS_API_KEY in ../app/.env." } });
-    const { messages } = (await body(req)) as { messages?: { role: string; content: string }[] };
+    if (!key) return json(res, 503, { error: { message: "Live mode is off: set THESYS_API_KEY (see .env.example)." } });
+    const { messages, edit } = (await body(req)) as { messages?: { role: string; content: string }[]; edit?: boolean };
     if (!Array.isArray(messages) || !messages.length) return json(res, 400, { error: { message: "messages is required" } });
     if (!takeCall()) return json(res, 429, { error: { message: `Daily limit of ${DAILY_LIMIT} live model calls reached. Use replay.` } });
 
@@ -77,7 +81,7 @@ export function chatPlugin(): Plugin {
       body: JSON.stringify({
         model: MODEL,
         stream: true,
-        messages: [{ role: "system", content: systemPrompt() }, ...messages.slice(-8)],
+        messages: [{ role: "system", content: systemPrompt({ edit: !!edit }) }, ...messages.slice(-8)],
       }),
     }).catch((e: Error) => e);
 

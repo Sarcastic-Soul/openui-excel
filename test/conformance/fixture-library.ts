@@ -2,7 +2,7 @@
 // buttons record their cell by statement id, so a runner can type into them and click them.
 import fs from "node:fs";
 import path from "node:path";
-import { createLibrary, defineAction, defineComponent, markReactive, type Library } from "@openuidev/lang-core";
+import { createLibrary, defineAction, defineComponent, defineFunction, markReactive, type Library } from "@openuidev/lang-core";
 import * as z from "zod/v4";
 import { str } from "../../src/components/util";
 import type { SheetPainter } from "../../src/render/scope";
@@ -20,8 +20,17 @@ export const dirs = (...p: string[]) =>
     .sort();
 const spec = JSON.parse(read("library.json")) as {
   root: string;
-  schema: { $defs: Record<string, Params>; actions?: Record<string, { params: Params }> };
+  schema: {
+    $defs: Record<string, Params>;
+    actions?: Record<string, { params: Params }>;
+    functions?: Record<string, { description?: string; params: Params }>;
+  };
   components: Record<string, { signature: string; description: string }>;
+};
+
+/** Implementations of library.json's functions. */
+const FUNCTIONS: Record<string, (args: Dict) => unknown> = {
+  Upper: ({ text }) => String(text ?? "").toUpperCase(),
 };
 
 /** Statement id -> cell address, refilled on every render. */
@@ -72,6 +81,10 @@ export const library = {
         props: props(spec.schema.$defs[name], new Set([...signature.matchAll(/(\w+)\??: \$binding</g)].map((m) => m[1]))),
         component: PAINTERS[name] ?? generic,
       }),
+    ),
+    // library.json's functions have no implementation; a runner supplies them.
+    functions: Object.entries(spec.schema.functions ?? {}).map(([name, f]) =>
+      defineFunction({ name, description: f.description ?? "", params: props(f.params), fn: FUNCTIONS[name] ?? (() => null) }),
     ),
     actions: Object.entries(spec.schema.actions ?? {}).map(([name, a]) =>
       defineAction({ name, description: "", params: props(a.params) }),

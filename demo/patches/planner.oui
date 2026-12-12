@@ -1,0 +1,5 @@
+header = CardHeader("Regional sales planner (12-month view)", "Edited by a follow-up: only the changed statements were sent.")
+$months = "12"
+kpis = Stack([revenueCard, totalCard, marginCard, rowsCard], "row")
+marginCard = Card([TextContent("Margin at 30%", "small"), TextContent("$" + $units * $price * 0.3, "large-heavy")])
+notice = Callout("success", "Patched in place", "This follow-up replaced the header, the months default and the KPI row, and added a margin card. Everything else kept its cells.")

@@ -2,6 +2,8 @@
 import type { Program } from "./panel";
 
 const files = import.meta.glob("../../demo/programs/*.oui", { query: "?raw", import: "default", eager: true }) as Record<string, string>;
+const patches = import.meta.glob("../../demo/patches/*.oui", { query: "?raw", import: "default", eager: true }) as Record<string, string>;
+const patchFor = (id: string) => Object.entries(patches).find(([path]) => path.endsWith(`/${id}.oui`))?.[1];
 
 /** Display names, in menu order. */
 const TITLES: Record<string, string> = {
@@ -16,7 +18,7 @@ const TITLES: Record<string, string> = {
 export const programs: Program[] = Object.entries(files)
   .map(([path, source]) => {
     const id = path.split("/").pop()!.replace(/\.oui$/, "");
-    return { id, title: TITLES[id] ?? id, source };
+    return { id, title: TITLES[id] ?? id, source, patch: patchFor(id) };
   })
   .sort((a, b) => {
     const order = Object.keys(TITLES);

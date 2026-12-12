@@ -5,7 +5,6 @@
 // OPENUI_FIXTURES points the runners at another fixture folder.
 import fs from "node:fs";
 import path from "node:path";
-import { isDeepStrictEqual } from "node:util";
 import { afterAll, describe, expect, it } from "vitest";
 import * as z from "zod/v4";
 import {
@@ -28,6 +27,7 @@ import {
   type ParseResult,
 } from "@openuidev/lang-core";
 import type { Library } from "@openuidev/lang-core";
+import { actionParamNames, asSet, claims, json, same, summarize } from "./summary";
 
 type Dict = Record<string, unknown>;
 type Call = { description?: string; params: { properties?: Dict } };
@@ -91,51 +91,7 @@ const actionParams = Object.fromEntries(
     Object.keys((a as Call).params.properties ?? {}),
   ]),
 );
-const json = <T>(v: T): T => (v === undefined ? v : JSON.parse(JSON.stringify(v)));
-const same = (a: unknown, b: unknown) => isDeepStrictEqual(json(a), json(b));
-
-// ─── Summary (README, "How the tree is summarized") ───
-
-type Ev = (ast: unknown) => unknown;
-
-function summarizeAction(s: Dict, ev: Ev): Dict {
-  switch (s.type) {
-    case "continue_conversation":
-      return {
-        action: "ToAssistant",
-        args: s.context == null ? [s.message] : [s.message, s.context],
-      };
-    case "open_url":
-      return { action: "OpenUrl", args: [s.url] };
-    case "set":
-      return { action: "Set", args: [s.target, ev(s.valueAST) ?? null] };
-    case "reset":
-      return { action: "Reset", args: s.targets };
-    case "run":
-      return { action: "Run", args: [s.statementId] };
-    default: {
-      const params = (s.params as Dict) ?? {};
-      const keys = actionParams[s.name as string] ?? Object.keys(params);
-      return { action: s.name, args: keys.map((k) => summarize(params[k], ev)) };
-    }
-  }
-}
-
-function summarize(v: unknown, ev: Ev): unknown {
-  if (v == null || typeof v !== "object") return v ?? null;
-  if (Array.isArray(v)) return v.map((x) => summarize(x, ev));
-  const o = v as Dict;
-  if (o.type === "element") {
-    const props = Object.entries(o.props as Dict)
-      .map(([k, pv]) => [k, summarize(pv, ev)])
-      .filter(([, s]) => s !== null);
-    return { type: o.typeName, props: Object.fromEntries(props) };
-  }
-  if (Array.isArray(o.steps))
-    return { actions: (o.steps as Dict[]).map((s) => summarizeAction(s, ev)) };
-  if (o.__reactive === "assign") return { $binding: o.target };
-  return Object.fromEntries(Object.entries(o).map(([k, pv]) => [k, summarize(pv, ev)]));
-}
+Object.assign(actionParamNames, actionParams);
 
 /** The canonical result at stream end, plus the evaluated tree for the roundtrip check. */
 function evaluateResult(result: ParseResult) {
@@ -172,23 +128,6 @@ function evaluateResult(result: ParseResult) {
   };
 }
 
-// ─── Comparison (README, "Comparison") ───
-
-/**
- * Each expected entry claims its own actual entry that agrees on the keys it lists, so an
- * `errors` entry without `statementId` matches any statement. Entries listing more keys go first.
- */
-function claims(expected: Dict[], actual: object[]): boolean {
-  const pool = [...actual] as Dict[];
-  return [...expected]
-    .sort((a, b) => Object.keys(b).length - Object.keys(a).length)
-    .every((e) => {
-      const i = pool.findIndex((a) => Object.entries(e).every(([k, v]) => same(v, a[k] ?? null)));
-      return i !== -1 && pool.splice(i, 1).length === 1;
-    });
-}
-
-const asSet = (xs: unknown) => (Array.isArray(xs) ? [...new Set(xs)].sort() : xs);
 const COMPARE: Record<string, (want: unknown, got: unknown) => boolean> = {
   root: same,
   errors: (w, g) =>

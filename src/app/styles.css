@@ -148,6 +148,23 @@ body {
   padding: 3px 4px;
 }
 
+.check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.check input {
+  width: auto;
+  margin: 0;
+}
+
+.pane .row {
+  flex-wrap: wrap;
+}
+
 .pane button {
   display: inline-flex;
   align-items: center;
