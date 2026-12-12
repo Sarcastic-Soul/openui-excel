@@ -1,0 +1,16 @@
+root = Stack([header, filters, summary, ticketCard, closedNote])
+header = CardHeader("Support desk", "Live ticket queue. Close a ticket from its row; the table reloads.")
+$status = "open"
+$ticketId = ""
+filters = Card([filterForm])
+filterForm = Form("filters", Buttons([refreshBtn]), [statusField])
+statusField = FormControl("Show", RadioGroup("status", [RadioItem("Open", "Waiting on us", "open"), RadioItem("Closed", "Done", "closed"), RadioItem("All", "Everything", "all")], "open", null, $status))
+refreshBtn = Button("Refresh", @Run(tickets), "secondary")
+tickets = Query("list_tickets", {status: $status}, {rows: []})
+closeTicket = Mutation("close_ticket", {id: $ticketId})
+summary = Stack([openCard, highCard], "row")
+openCard = Card([TextContent("Tickets shown", "small"), TextContent("" + @Count(tickets.rows), "large-heavy")])
+highCard = Card([TextContent("High priority", "small"), TextContent("" + @Count(@Filter(tickets.rows, "priority", "==", "high")), "large-heavy")])
+ticketCard = Card([CardHeader("Queue"), ticketTable])
+ticketTable = Table([Col("Ticket", tickets.rows.id), Col("Title", tickets.rows.title), Col("Priority", @Each(tickets.rows, "t", Tag(t.priority, null, "sm", t.priority == "high" ? "danger" : t.priority == "medium" ? "warning" : "neutral"))), Col("Action", @Each(tickets.rows, "t", t.status == "open" ? Button("Close", Action([@Set($ticketId, t.id), @Run(closeTicket), @Run(tickets)]), "secondary", "normal", "small") : "closed"), "action")])
+closedNote = TextCallout("neutral", "Last closed", $ticketId == "" ? "Nothing closed yet." : "You closed " + $ticketId + ".")

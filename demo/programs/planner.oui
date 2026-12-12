@@ -1,0 +1,25 @@
+root = Stack([header, planCard, kpis, salesTabs, ordersCard, notice])
+header = CardHeader("Regional sales planner", "Orange cells are inputs. Change one and the sheet follows.")
+$region = "all"
+$units = "120"
+$price = "25"
+$months = "6"
+planCard = Card([planForm])
+planForm = Form("plan", Buttons([askBtn, resetBtn]), [regionField, unitsField, priceField, monthsField])
+regionField = FormControl("Region", Select("region", [SelectItem("all", "All regions"), SelectItem("north", "North"), SelectItem("south", "South")], "Pick a region", null, $region))
+unitsField = FormControl("Units per month", Input("units", "How many units", "number", {min: 0, max: 100000}, $units))
+priceField = FormControl("Unit price ($)", Input("price", "Price per unit", "number", {min: 1}, $price))
+monthsField = FormControl("Months", Select("months", [SelectItem("3", "3 months"), SelectItem("6", "6 months"), SelectItem("12", "12 months")], null, null, $months), "How far ahead to plan")
+askBtn = Button("Explain this plan", @ToAssistant("Explain the sales plan"))
+resetBtn = Button("Reset", @Reset($units, $price, $months, $region), "secondary")
+kpis = Stack([revenueCard, totalCard, rowsCard], "row")
+revenueCard = Card([TextContent("Monthly revenue", "small"), TextContent("$" + $units * $price, "large-heavy")])
+totalCard = Card([TextContent("Plan total", "small"), TextContent("$" + $units * $price * $months, "large-heavy")])
+rowsCard = Card([TextContent("Orders shown", "small"), TextContent("" + @Count(sales.rows), "large-heavy")])
+sales = Query("sales_by_month", {region: $region, months: $months}, {rows: []})
+salesTabs = Tabs([TabItem("chart", "Revenue chart", [revenueChart]), TabItem("mix", "Channel mix", [mixChart])])
+revenueChart = BarChart(sales.rows.month, [Series("Revenue", sales.rows.revenue), Series("Target", sales.rows.target)], "grouped", "Month", "USD")
+mixChart = PieChart(["Online", "Retail", "Partners"], [@Sum(sales.rows.online), @Sum(sales.rows.retail), @Sum(sales.rows.partners)], "donut")
+ordersCard = Card([CardHeader("Monthly detail"), ordersTable])
+ordersTable = Table([Col("Month", sales.rows.month), Col("Revenue", sales.rows.revenue, "number"), Col("Target", sales.rows.target, "number"), Col("Status", @Each(sales.rows, "r", Tag(r.revenue >= r.target ? "On track" : "Behind", null, "sm", r.revenue >= r.target ? "success" : "danger")))])
+notice = Callout("info", "Tip", "Pick a region in the dropdown: the query runs again and the chart, table and totals redraw.")

@@ -1,0 +1,16 @@
+root = Stack([header, inputs, results, totalLine, note])
+header = CardHeader("Loan calculator", "Change amount, rate or years. The totals are real Excel formulas over named cells.")
+$amount = "250000"
+$rate = "6"
+$years = "30"
+inputs = Card([Form("loan", Buttons([explainBtn]), [amountField, rateField, yearsField])])
+amountField = FormControl("Amount ($)", Input("amount", "250000", "number", {min: 1000}, $amount))
+rateField = FormControl("Interest rate (% a year)", Input("rate", "6", "number", {min: 0, max: 30}, $rate))
+yearsField = FormControl("Years", Input("years", "30", "number", {min: 1, max: 40}, $years))
+explainBtn = Button("Explain the numbers", @ToAssistant("Explain how this loan payment is calculated"))
+results = Stack([paidCard, interestCard, monthsCard], "row")
+paidCard = Card([TextContent("Months", "small"), TextContent("" + $years * 12, "large-heavy")])
+interestCard = Card([TextContent("Simple interest a year", "small"), TextContent("$" + @Round($amount * $rate / 100), "large-heavy")])
+monthsCard = Card([TextContent("Principal a month", "small"), TextContent("$" + @Round($amount / ($years * 12), 2), "large-heavy")])
+totalLine = TextCallout("info", "Simple interest over the whole term", "$" + @Round($amount * $rate / 100 * $years) + " on a loan of $" + $amount)
+note = Callout("neutral", "How this works", "Each total cell holds a formula such as =state_years*12. Save the workbook, close the add-in, change a named cell: Excel still recalculates.")
