@@ -48,14 +48,16 @@ export const InlineHeader: SheetPainter = (node, box, scope) => {
 };
 
 /** A tinted band in Excel's Good / Bad / Neutral colors, with a colored left edge. */
-function banner(scope: PaintScope, box: Box, variant: unknown, title: string, description: string): number {
+function banner(scope: PaintScope, node: ElementNode, box: Box, variant: unknown): number {
   const tone = tones[toneOf(variant)];
   let row = box.row;
-  const lines = [title && { text: title, bold: true }, description && { text: plainText(description), bold: false }].filter(
-    Boolean,
-  ) as { text: string; bold: boolean }[];
+  const lines = [
+    { prop: "title", text: str(node.props.title), bold: true },
+    { prop: "description", text: plainText(str(node.props.description)), bold: false },
+  ].filter((l) => l.text);
   for (const line of lines) {
-    scope.canvas.span({ ...box, row }, line.text, { bold: line.bold, color: tone.color, fill: tone.fill, indent: 1 });
+    const address = scope.canvas.span({ ...box, row }, line.text, { bold: line.bold, color: tone.color, fill: tone.fill, indent: 1 });
+    scope.liveFormula(node, line.prop, address);
     row++;
   }
   const range = { col: box.col, row: box.row, col2: box.col + box.width - 1, row2: row - 1 };
@@ -73,11 +75,11 @@ export const Callout: SheetPainter = (node, box, scope) => {
     return 0;
   }
   if (field.isReactive && !scope.streaming) scope.timer("dismiss", 3000, () => field.setValue(false));
-  return banner(scope, box, node.props.variant, str(node.props.title), str(node.props.description));
+  return banner(scope, node, box, node.props.variant);
 };
 
 export const TextCallout: SheetPainter = (node, box, scope) =>
-  banner(scope, box, node.props.variant ?? "neutral", str(node.props.title), str(node.props.description));
+  banner(scope, node, box, node.props.variant ?? "neutral");
 
 /**
  * Markdown as rows: headings, paragraphs, bullets, quotes, code, and pipe tables as real cells.

@@ -10,6 +10,7 @@ const TITLES: Record<string, string> = {
   showcase: "Component tour (cards, lists, markdown, charts)",
   signup: "Signup form (validation, checkboxes, dates)",
   loan: "Loan calculator (formulas that outlive the add-in)",
+  budget: "Budget tracker (a saved live answer from the model)",
 };
 
 export const programs: Program[] = Object.entries(files)

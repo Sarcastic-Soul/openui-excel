@@ -50,7 +50,8 @@ describe("xlsx export", () => {
   it.skipIf(!existsSync(SOFFICE))("LibreOffice computes every formula to the runtime's value", { timeout: 240_000 }, async () => {
     rmSync(DIR, { recursive: true, force: true });
     mkdirSync(DIR, { recursive: true });
-    for (const name of ["planner", "loan"]) {
+    const inputs: Record<string, string> = { planner: "state_units", loan: "state_years", budget: "state_food" };
+    for (const [name, units] of Object.entries(inputs)) {
       const t = await mount(demo(name));
       const check = async (tag: string) => {
         const model = t.workbook.toModel();
@@ -63,8 +64,7 @@ describe("xlsx export", () => {
       };
       await check("start");
       // Change one input in the runtime: the export must still agree after the rewrite.
-      const units = name === "planner" ? "state_units" : "state_years";
-      await t.type(t.named(units), 17);
+      await t.type(t.named(units), 1717);
       await check("edited");
     }
   });

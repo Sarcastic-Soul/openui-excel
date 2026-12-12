@@ -1,0 +1,53 @@
+root = Stack([header, remainingCallout, topRow, tableCard], "column", "l")
+
+$income = 5000
+$housing = 1800
+$food = 750
+$utilities = 450
+
+incomeNum = $income * 1
+housingNum = $housing * 1
+foodNum = $food * 1
+utilitiesNum = $utilities * 1
+
+totalExpenses = housingNum + foodNum + utilitiesNum
+remaining = incomeNum - totalExpenses
+totalShare = incomeNum > 0 ? (totalExpenses / incomeNum) * 100 : 0
+
+housingShare = incomeNum > 0 ? @Round((housingNum / incomeNum) * 100, 1) : 0
+foodShare = incomeNum > 0 ? @Round((foodNum / incomeNum) * 100, 1) : 0
+utilitiesShare = incomeNum > 0 ? @Round((utilitiesNum / incomeNum) * 100, 1) : 0
+
+calloutVariant = remaining > 0 ? "success" : remaining == 0 ? "warning" : "error"
+calloutTitle = remaining >= 0 ? "Remaining Budget: $" + @Round(remaining, 2) : "Over Budget by $" + @Round(@Abs(remaining), 2)
+calloutDesc = remaining >= 0 ? "You have $" + @Round(remaining, 2) + " left out of $" + @Round(incomeNum, 2) + " monthly income (" + @Round(totalShare, 1) + "% spent)." : "Your expenses of $" + @Round(totalExpenses, 2) + " exceed your $" + @Round(incomeNum, 2) + " monthly income."
+
+header = TextContent("Monthly Budget Tracker", "large-heavy")
+remainingCallout = Callout(calloutVariant, calloutTitle, calloutDesc)
+
+topRow = Stack([inputsCard, chartCard], "row", "l", "stretch", "start", true)
+
+inputsCard = Card([inputsHeader, budgetForm])
+inputsHeader = CardHeader("Income & Expenses", "Enter your monthly amounts")
+budgetForm = Form("budget", formButtons, [incomeField, housingField, foodField, utilitiesField])
+incomeField = FormControl("Monthly Income ($)", Input("income", "Enter monthly income", "number", { required: true, min: 0 }, $income))
+housingField = FormControl("Housing ($)", Input("housing", "Rent or mortgage", "number", { required: true, min: 0 }, $housing))
+foodField = FormControl("Food & Groceries ($)", Input("food", "Groceries and dining", "number", { required: true, min: 0 }, $food))
+utilitiesField = FormControl("Utilities & Bills ($)", Input("utilities", "Electricity, internet, water", "number", { required: true, min: 0 }, $utilities))
+formButtons = Buttons([resetBtn])
+resetBtn = Button("Reset Defaults", @Reset($income, $housing, $food, $utilities), "secondary")
+
+chartCard = Card([chartHeader, expensePie])
+chartHeader = CardHeader("Expense Breakdown", "Distribution across categories")
+expensePie = PieChart(expenseLabels, expenseAmounts, "donut")
+
+tableCard = Card([tableHeader, expenseTable])
+tableHeader = CardHeader("Expenses & Income Share", "Each category as a percentage of monthly income")
+expenseTable = Table([colCategory, colAmount, colShare])
+colCategory = Col("Expense", expenseLabels, "string")
+colAmount = Col("Amount ($)", expenseAmounts, "number")
+colShare = Col("Share of Income (%)", expenseShares, "number")
+
+expenseLabels = ["Housing", "Food & Groceries", "Utilities & Bills"]
+expenseAmounts = [housingNum, foodNum, utilitiesNum]
+expenseShares = [housingShare, foodShare, utilitiesShare]
