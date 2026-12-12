@@ -15,12 +15,17 @@
  * - names come back unquoted when the sheet name allows it (=OpenUI!$C$5);
  * - removing a table (convertToRange, then clearing its formats) keeps the values but drops
  *   every format in its range;
- * - a mouse click fires a click event every time; moving the selection with the keyboard
- *   fires only a selection change.
+ * - a mouse click fires a click event every time, for the cell clicked (inside a merged area
+ *   that may not be its top-left cell); moving the selection with the keyboard fires only a
+ *   selection change;
+ * - while a batch is being written, events are off: a value the user types then fires no edit
+ *   event. Like the Office port, the fake then reads the watched input cells back after the
+ *   batch and reports values that differ from what it wrote;
+ * - a cell takes at most 32,767 characters.
  */
 import { cellAddress, excelRef, inRange, parseCell, parseRange, type RangeRef } from "../sheet/address";
 import { emptySheet, type SheetContent, type WorkbookModel } from "../sheet/model";
-import { coerceLikeExcel, excelCoerces } from "../sheet/coercion";
+import { coerceLikeExcel, excelCoerces, MAX_CELL_TEXT } from "../sheet/coercion";
 import type {
   CellEdit,
   CellSelection,
@@ -47,16 +52,52 @@ export class FakeWorkbook implements WorkbookPort {
   private selectListeners = new Set<(selection: CellSelection) => void>();
   private clickListeners = new Set<(selection: CellSelection) => void>();
   private changeListeners = new Set<() => void>();
+  /** True while a batch is being written (events off, as with enableEvents = false). */
+  private writing = false;
+  /** What our own writes put in each cell, by "sheet!address". */
+  private written = new Map<string, CellValue | undefined>();
+  private watched = new Map<string, string[]>();
+
+  watch(sheet: string, addresses: string[]): void {
+    this.watched.set(sheet, addresses);
+  }
+
+  /** Edits made while events were off: report watched cells that differ from what we wrote. */
+  private reconcile(): void {
+    const edits: CellEdit[] = [];
+    for (const [sheet, addresses] of this.watched) {
+      const content = this.sheets.get(sheet);
+      if (!content) continue;
+      for (const address of addresses) {
+        const key = `${sheet}!${address}`;
+        if (!this.written.has(key)) continue;
+        const now = content.cells.get(address)?.value;
+        const wrote = this.written.get(key);
+        if ((now ?? "") !== (wrote ?? "")) {
+          edits.push({ sheet, address, value: now ?? null });
+          this.written.set(key, now);
+        }
+      }
+    }
+    if (edits.length) for (const l of this.editListeners) l(edits);
+  }
+
   /** Optional delay per batch, to mimic Excel's round trip in previews. */
   latencyMs = 0;
   private queue: Promise<void> = Promise.resolve();
 
   apply(ops: SheetOp[]): Promise<void> {
     const run = async () => {
-      if (this.latencyMs) await new Promise((r) => setTimeout(r, this.latencyMs));
-      for (const op of ops) this.applyOne(op);
-      this.batches.push(ops);
+      this.writing = true;
+      try {
+        if (this.latencyMs) await new Promise((r) => setTimeout(r, this.latencyMs));
+        for (const op of ops) this.applyOne(op);
+        this.batches.push(ops);
+      } finally {
+        this.writing = false;
+      }
       for (const l of this.changeListeners) l();
+      this.reconcile();
     };
     this.queue = this.queue.then(run, run);
     return this.queue;
@@ -103,6 +144,8 @@ export class FakeWorkbook implements WorkbookPort {
     // Typing over a formula replaces it, as in Excel.
     sheet.cells.set(anchor, { ...prev, value, formula: undefined });
     for (const l of this.changeListeners) l();
+    if (this.writing) return true; // events are off while a batch is written
+    this.written.set(`${sheetName}!${anchor}`, value);
     for (const l of this.editListeners) l([{ sheet: sheetName, address: anchor, value }]);
     return true;
   }
@@ -118,7 +161,7 @@ export class FakeWorkbook implements WorkbookPort {
   click(address: string, sheetName = this.activeSheet ?? ""): void {
     const anchor = this.anchorOf(this.sheet(sheetName), address);
     this.move(anchor, sheetName);
-    for (const l of this.clickListeners) l({ sheet: sheetName, address: anchor });
+    for (const l of this.clickListeners) l({ sheet: sheetName, address });
   }
 
   /** Move the selection with the keyboard (arrows, Tab, Enter): no click event. */
@@ -219,7 +262,10 @@ export class FakeWorkbook implements WorkbookPort {
     const s = this.sheet(op.sheet);
     switch (op.op) {
       case "cells":
-        for (const [address, spec] of op.cells) this.writeCell(s, address, spec);
+        for (const [address, spec] of op.cells) {
+          this.writeCell(s, address, spec);
+          this.written.set(`${op.sheet}!${address}`, s.cells.get(address)?.value);
+        }
         return;
       case "merge": {
         const r = parseRange(op.range);
@@ -315,6 +361,9 @@ export class FakeWorkbook implements WorkbookPort {
           throw new FakeWorkbookError(`value written at ${address} inside merge ${m}`);
         }
       }
+    }
+    if (typeof spec?.value === "string" && spec.value.length > MAX_CELL_TEXT) {
+      throw new FakeWorkbookError(`text at ${address} is over Excel's ${MAX_CELL_TEXT}-character cell limit`);
     }
     if (spec === null) s.cells.delete(address);
     else if (typeof spec.value === "string" && !spec.formula && spec.format?.numberFormat !== "@" && excelCoerces(spec.value)) {

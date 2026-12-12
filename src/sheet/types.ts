@@ -155,4 +155,9 @@ export interface WorkbookPort {
   onClick?(listener: (selection: CellSelection) => void): () => void;
   /** Select a cell, so the next click on the previous one is a new selection. */
   select(sheet: string, address: string): Promise<void>;
+  /**
+   * The input cells to check after each batch. A port that turns events off while it writes
+   * reads them back and reports any value the user typed meanwhile as an edit.
+   */
+  watch?(sheet: string, addresses: string[]): void;
 }

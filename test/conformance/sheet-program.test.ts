@@ -50,7 +50,9 @@ async function render(files: Record<string, string>, lib: Library<SheetPainter> 
     clickDebounceMs: 0,
     // At stream end no fetch has returned: every tool exists and never answers.
     toolProvider: pending,
-    onError: (e) => (errors = e),
+    // The renderer also reports unresolved references as errors; the spec lists them under
+    // `unresolved` (compared below), so they are left out of `errors` here.
+    onError: (e) => (errors = e.filter((x) => (x.code as string) !== "unresolved-reference")),
   });
   const failures: unknown[] = [];
   const apply = workbook.apply.bind(workbook);

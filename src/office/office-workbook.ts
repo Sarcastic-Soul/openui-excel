@@ -1,11 +1,15 @@
 /**
  * The WorkbookPort over Office.js (Excel JavaScript API).
  *
- * One `apply(ops)` is one `Excel.run`. Inside it the writes are synced in slices of about
- * CELLS_PER_SYNC cells, because Excel on the web refuses requests over 5 MB; columns of cells
- * with the same format are written as one range (one 2D values array, one set of format calls).
- * Our own writes run with `context.runtime.enableEvents = false`, so only the user's edits come
- * back, and big batches suspend screen updating.
+ * One `apply(ops)` is one `Excel.run`. Inside it the writes are synced in slices cut by an
+ * estimated request size (slices.ts), because Excel on the web refuses requests over 5 MB;
+ * columns of cells with the same format are written as one range. Our own writes run with
+ * `context.runtime.enableEvents = false`, so only the user's edits come back; events are turned
+ * on again in a separate request even when the batch fails, and the watched input cells are read
+ * back afterwards so a value typed during the batch is not lost. Big batches suspend screen
+ * updating for each write slice.
+ *
+ * Sheets are tracked by id: if the user renames "OpenUI", the add-in keeps writing to it.
  *
  * Requirement sets: ExcelApi 1.9 at least (collection events, indentLevel, screen updating).
  * Used when present: 1.10 (single-click events for button cells), 1.13 (Table.resize), 1.16
@@ -13,6 +17,8 @@
  * get a TRUE/FALSE dropdown).
  */
 import { cellAddress, excelRef, parseCell, parseRange } from "../sheet/address";
+import { excelValue } from "../sheet/coercion";
+import { BYTE_BUDGET, estimateBytes, groupRuns, sliceRuns } from "./slices";
 import type {
   CellEdit,
   CellFormat,
@@ -28,10 +34,10 @@ import type {
 const PX_TO_PT = 0.75;
 const DEFAULT_COL_PT = 48;
 const DEFAULT_ROW_PT = 15;
-/** Cells written per context.sync(): about 30 property sets each keeps a request near 1 MB. */
-export const CELLS_PER_SYNC = 400;
 /** Batches with more cells than this suspend screen updating. */
 const BIG_BATCH = 200;
+/** Estimated bytes for ops other than cells (merge, validation, table, chart...). */
+const OP_BYTES = 2_000;
 
 const supports = (version: string) => Office.context.requirements.isSetSupported("ExcelApi", version);
 
@@ -42,39 +48,20 @@ function splitRef(ref: string): { sheet: string; address: string } {
   return { sheet: (m[1] ?? m[2]).replace(/''/g, "'"), address: m[3].replace(/\$/g, "") };
 }
 
-type CellWrite = [string, CellSpec | null];
-
-/**
- * Group cell writes into vertical runs: same column, consecutive rows, same format, plain values
- * (no formula, link or IMAGE). Each run is one range write. Everything else is one cell.
- */
-export function groupRuns(cells: CellWrite[]): { address: string; rows: number; specs: (CellSpec | null)[] }[] {
-  const key = (spec: CellSpec | null) => (spec === null ? "clear" : spec.formula || spec.link ? null : JSON.stringify(spec.format ?? {}));
-  const sorted = [...cells].sort((a, b) => {
-    const [x, y] = [parseCell(a[0]), parseCell(b[0])];
-    return x.col - y.col || x.row - y.row;
-  });
-  const runs: { address: string; rows: number; specs: (CellSpec | null)[]; key: string | null; col: number; row: number }[] = [];
-  for (const [address, spec] of sorted) {
-    const c = parseCell(address);
-    const k = key(spec);
-    const last = runs.at(-1);
-    if (last && k !== null && last.key === k && last.col === c.col && last.row + last.rows === c.row) {
-      last.rows++;
-      last.specs.push(spec);
-    } else {
-      runs.push({ address, rows: 1, specs: [spec], key: k, col: c.col, row: c.row });
-    }
-  }
-  return runs.map(({ address, rows, specs }) => ({ address, rows, specs }));
-}
+export { groupRuns } from "./slices";
 
 export class OfficeWorkbook implements WorkbookPort {
   private queue: Promise<void> = Promise.resolve();
   private editListeners = new Set<(edits: CellEdit[]) => void>();
   private selectListeners = new Set<(selection: CellSelection) => void>();
   private clickListeners = new Set<(selection: CellSelection) => void>();
+  /** Worksheet id -> our sheet name (stays right when the user renames the sheet). */
   private sheetNames = new Map<string, string>();
+  /** Our sheet name -> worksheet id. */
+  private ids = new Map<string, string>();
+  /** Values our own writes put in cells, by "sheet!address" (to spot edits made meanwhile). */
+  private written = new Map<string, unknown>();
+  private watched = new Map<string, string[]>();
   private readonly checkboxes = supports("1.18");
   private readonly tableResize = supports("1.13");
   private readonly imageFunction = supports("1.16");
@@ -127,6 +114,10 @@ export class OfficeWorkbook implements WorkbookPort {
     }).catch(() => {});
   }
 
+  watch(sheet: string, addresses: string[]): void {
+    this.watched.set(sheet, addresses);
+  }
+
   apply(ops: SheetOp[]): Promise<void> {
     const run = async () => {
       this.lastErrors = [];
@@ -143,6 +134,7 @@ export class OfficeWorkbook implements WorkbookPort {
         }
         console.warn("OpenUI: batch failed, applied op by op", error, this.lastErrors);
       }
+      await this.reconcile();
     };
     this.queue = this.queue.then(run, run);
     return this.queue;
@@ -151,12 +143,13 @@ export class OfficeWorkbook implements WorkbookPort {
   // ─── Events ───
 
   private async sheetName(context: Excel.RequestContext, id: string): Promise<string> {
+    // Our own sheets map by id, whatever the user renamed them to.
     let name = this.sheetNames.get(id);
     if (!name) {
       const sheet = context.workbook.worksheets.getItem(id).load("name");
       await context.sync();
-      name = sheet.name;
-      this.sheetNames.set(id, name);
+      // Not cached: a sheet that is not ours may be renamed, or renamed to one of our names.
+      return sheet.name;
     }
     return name;
   }
@@ -194,34 +187,101 @@ export class OfficeWorkbook implements WorkbookPort {
   // ─── Applying ops ───
 
   private async run(ops: SheetOp[]): Promise<void> {
+    try {
+      await this.write(ops);
+    } finally {
+      // Events back on in a request of its own, so a failed batch cannot leave them off.
+      await Excel.run(async (context) => {
+        context.runtime.enableEvents = true;
+        await context.sync();
+      }).catch((e) => console.warn("OpenUI: could not turn events back on", e));
+    }
+  }
+
+  /** Values typed into watched input cells while events were off come back as edits. */
+  private async reconcile(): Promise<void> {
+    const watched = [...this.watched].filter(([, a]) => a.length);
+    if (!watched.length) return;
+    await Excel.run(async (context) => {
+      const reads: { sheet: string; address: string; range: Excel.Range }[] = [];
+      for (const [sheet, addresses] of watched) {
+        const id = this.ids.get(sheet);
+        const ws = context.workbook.worksheets.getItemOrNullObject(id ?? sheet);
+        for (const address of addresses) {
+          if (!this.written.has(`${sheet}!${address}`)) continue;
+          reads.push({ sheet, address, range: ws.getRange(address).load("values") });
+        }
+      }
+      if (!reads.length) return;
+      await context.sync();
+      const edits: CellEdit[] = [];
+      for (const { sheet, address, range } of reads) {
+        const now = range.values?.[0]?.[0];
+        const key = `${sheet}!${address}`;
+        if (String(now ?? "") !== String(this.written.get(key) ?? "")) {
+          this.written.set(key, now);
+          edits.push({ sheet, address, value: now as CellValue });
+        }
+      }
+      if (edits.length) for (const l of this.editListeners) l(edits);
+    }).catch(() => {});
+  }
+
+  private async write(ops: SheetOp[]): Promise<void> {
     await Excel.run(async (context) => {
       context.runtime.enableEvents = false;
       const book = context.workbook;
       const cellCount = ops.reduce((n, o) => n + (o.op === "cells" ? o.cells.length : 0), 0);
-      if (cellCount > BIG_BATCH) context.application.suspendScreenUpdatingUntilNextSync();
+      const big = cellCount > BIG_BATCH;
 
       const touched = new Set(ops.filter((o) => o.op !== "name").map((o) => (o as { sheet: string }).sheet));
       for (const o of ops) if (o.op === "chart" && o.spec) touched.add(o.spec.dataSheet);
 
-      // Read what exists: sheets, their tables and charts, the workbook names.
-      const found = new Map<string, Excel.Worksheet>();
-      for (const name of touched) found.set(name, book.worksheets.getItemOrNullObject(name));
+      // Read what exists: sheets (by id when we know it), their tables and charts, the names.
+      const byId = new Map<string, Excel.Worksheet>();
+      const byName = new Map<string, Excel.Worksheet>();
+      for (const name of touched) {
+        const id = this.ids.get(name);
+        if (id) byId.set(name, book.worksheets.getItemOrNullObject(id).load("id,name"));
+        byName.set(name, book.worksheets.getItemOrNullObject(name).load("id,name"));
+      }
       const names = book.names.load("items/name,items/formula");
       const tablesOf = new Map<string, Excel.TableCollection>();
       const chartsOf = new Map<string, Excel.ChartCollection>();
       await context.sync();
       const sheets = new Map<string, Excel.Worksheet>();
-      for (const [name, s] of found) {
-        const sheet = s.isNullObject ? book.worksheets.add(name) : s;
+      for (const name of touched) {
+        const known = byId.get(name);
+        const named = byName.get(name)!;
+        const sheet = known && !known.isNullObject ? known : !named.isNullObject ? named : book.worksheets.add(name);
+        sheet.load("id,name");
         sheets.set(name, sheet);
         tablesOf.set(name, sheet.tables.load("items/name"));
         chartsOf.set(name, sheet.charts.load("items/name"));
       }
       const tableRanges = new Map<string, Excel.Range>();
       await context.sync();
+      // The current name of each of our sheets (the user may have renamed it).
+      const actual = new Map<string, string>();
+      for (const [name, sheet] of sheets) {
+        this.ids.set(name, sheet.id);
+        this.sheetNames.set(sheet.id, name);
+        actual.set(name, sheet.name);
+      }
       for (const tables of tablesOf.values()) for (const t of tables.items) tableRanges.set(t.name, t.getRange().load("address"));
       await context.sync();
 
+      /** A reference written with our sheet name, pointed at the sheet's current name. */
+      const realRef = (ref: string) => {
+        try {
+          const { sheet: s } = splitRef(ref);
+          const now = actual.get(s);
+          if (!now || now === s) return ref;
+          return ref.replace(/^(=?)(?:'(?:[^']|'')+'|[^'!]+)!/, `$1'${now.replace(/'/g, "''")}'!`);
+        } catch {
+          return ref;
+        }
+      };
       // Excel returns =OpenUI!$C$5 where we write ='OpenUI'!$C$5: compare normalized.
       const existingNames = new Map(names.items.map((n) => [n.name, excelRef(n.formula)]));
       const sheet = (name: string) => sheets.get(name)!;
@@ -230,12 +290,16 @@ export class OfficeWorkbook implements WorkbookPort {
         return (sheets.get(s) ?? book.worksheets.getItem(s)).getRange(address);
       };
       const smooth: { sheet: string; name: string }[] = [];
+      const written: [string, unknown][] = [];
+      // Writes start here: suspend screen updating for this request (it lasts until a sync).
+      if (big) context.application.suspendScreenUpdatingUntilNextSync();
       let pending = 0;
-      const maybeSync = async (cells: number) => {
-        pending += cells;
-        if (pending >= CELLS_PER_SYNC) {
+      const maybeSync = async (bytes: number) => {
+        pending += bytes;
+        if (pending >= BYTE_BUDGET) {
           pending = 0;
           await context.sync();
+          if (big) context.application.suspendScreenUpdatingUntilNextSync();
         }
       };
 
@@ -244,7 +308,7 @@ export class OfficeWorkbook implements WorkbookPort {
           case "sheet": {
             const s = sheet(op.sheet);
             if (op.reset) {
-              this.reset(s, tablesOf.get(op.sheet)!, chartsOf.get(op.sheet)!, op.sheet, existingNames, book);
+              this.reset(s, tablesOf.get(op.sheet)!, chartsOf.get(op.sheet)!, actual.get(op.sheet) ?? op.sheet, existingNames, book);
             }
             s.showGridlines = op.gridlines;
             if (op.tabColor) s.tabColor = op.tabColor;
@@ -254,10 +318,14 @@ export class OfficeWorkbook implements WorkbookPort {
           }
           case "cells": {
             const ws = sheet(op.sheet);
-            for (const run of groupRuns(op.cells)) {
-              if (run.rows === 1) this.writeCell(ws.getRange(run.address), run.specs[0]);
-              else this.writeRun(ws, run.address, run.specs);
-              await maybeSync(run.rows);
+            for (const slice of sliceRuns(groupRuns(op.cells))) {
+              for (const run of slice) {
+                if (run.rows === 1) this.writeCell(ws.getRange(run.address), run.specs[0]);
+                else this.writeRun(ws, run.address, run.specs);
+                const start = parseCell(run.address);
+                run.specs.forEach((spec, i) => written.push([`${op.sheet}!${cellAddress(start.col, start.row + i)}`, spec?.value ?? null]));
+                await maybeSync(estimateBytes(run));
+              }
             }
             break;
           }
@@ -273,9 +341,14 @@ export class OfficeWorkbook implements WorkbookPort {
           case "rowHeight":
             sheet(op.sheet).getRangeByIndexes(op.row, 0, 1, 1).format.rowHeight = op.height === null ? DEFAULT_ROW_PT : op.height * PX_TO_PT;
             break;
-          case "validation":
-            writeValidation(sheet(op.sheet).getRange(op.range), op.spec);
+          case "validation": {
+            const spec = op.spec?.rule.kind === "list" && op.spec.rule.source.startsWith("=")
+              ? { ...op.spec, rule: { ...op.spec.rule, source: realRef(op.spec.rule.source) } }
+              : op.spec;
+            const tl = parseRange(op.range);
+            writeValidation(sheet(op.sheet).getRange(op.range), spec, cellAddress(tl.col, tl.row));
             break;
+          }
           case "checkbox": {
             const range = sheet(op.sheet).getRange(op.range);
             if (this.checkboxes) range.control = { type: op.on ? Excel.CellControlType.checkbox : Excel.CellControlType.empty };
@@ -347,7 +420,7 @@ export class OfficeWorkbook implements WorkbookPort {
           }
           case "name": {
             const had = existingNames.get(op.name);
-            const want = op.ref ? excelRef(op.ref) : null;
+            const want = op.ref ? excelRef(realRef(op.ref)) : null;
             if (had !== undefined) {
               if (want && had === want) break;
               book.names.getItem(op.name).delete();
@@ -360,8 +433,10 @@ export class OfficeWorkbook implements WorkbookPort {
             break;
           }
         }
+        if (op.op !== "cells") await maybeSync(OP_BYTES);
       }
       await context.sync();
+      for (const [key, value] of written) this.written.set(key, value);
 
       if (smooth.length) {
         const series = smooth.map((s) => sheet(s.sheet).charts.getItem(s.name).series.load("items"));
@@ -441,7 +516,7 @@ export class OfficeWorkbook implements WorkbookPort {
       return;
     }
     if (spec.formula) range.formulas = [[spec.formula]];
-    else range.values = [[cellText(spec.value)]];
+    else range.values = [[excelValue(spec.value, spec.format?.numberFormat)]];
     if (spec.link) range.hyperlink = { address: spec.link, textToDisplay: String(spec.value ?? spec.link) };
   }
 
@@ -456,7 +531,7 @@ export class OfficeWorkbook implements WorkbookPort {
     }
     const format = specs[0].format ?? {};
     this.applyFormat(range, format, specs.map(() => [format.numberFormat ?? "General"]));
-    range.values = specs.map((s) => [cellText(s?.value)]);
+    range.values = specs.map((s) => [excelValue(s?.value, format.numberFormat)]);
   }
 
   private applyFormat(range: Excel.Range, f: CellFormat, numberFormat: string[][]): void {
@@ -491,26 +566,23 @@ export class OfficeWorkbook implements WorkbookPort {
   }
 }
 
-/** A value for range.values: text that starts like a formula is stored as text. */
-function cellText(v: CellValue | undefined): string | number | boolean {
-  const value = v ?? "";
-  return typeof value === "string" && /^[=+@-]/.test(value) && value.length > 1 && !/^-\d/.test(value) ? `'${value}` : value;
-}
-
 function sameTopLeftAndWidth(a: { col: number; row: number; col2: number }, b: { col: number; row: number; col2: number }) {
   return a.col === b.col && a.row === b.row && a.col2 === b.col2;
 }
 
-/** Data validation; open-ended number and length rules use >= or <= instead of huge bounds. */
-export function validationRule(spec: ValidationSpec): Excel.DataValidationRule | null {
+/**
+ * Data validation. One-sided rules use >= or <=. A number rule with no bound at all is a custom
+ * rule over the range's top-left cell (`=ISNUMBER(B5)`), so no made-up bound is needed.
+ */
+export function validationRule(spec: ValidationSpec, topLeft = "A1"): Excel.DataValidationRule | null {
   const r = spec.rule;
   const bounded = (min?: number, max?: number): Excel.BasicDataValidation => {
     if (min !== undefined && max !== undefined) return { formula1: min, formula2: max, operator: Excel.DataValidationOperator.between };
     if (min !== undefined) return { formula1: min, operator: Excel.DataValidationOperator.greaterThanOrEqualTo };
-    if (max !== undefined) return { formula1: max, operator: Excel.DataValidationOperator.lessThanOrEqualTo };
-    // Any number: a rule with no bound still rejects text.
-    return { formula1: -1e15, operator: Excel.DataValidationOperator.greaterThanOrEqualTo };
+    return { formula1: max!, operator: Excel.DataValidationOperator.lessThanOrEqualTo };
   };
+  const open = (r.kind === "decimal" || r.kind === "wholeNumber") && r.min === undefined && r.max === undefined;
+  if (open) return { custom: { formula: unboundedNumberFormula(r.kind as "decimal" | "wholeNumber", topLeft) } };
   switch (r.kind) {
     case "list":
       return { list: { inCellDropDown: true, source: r.source } };
@@ -527,10 +599,15 @@ export function validationRule(spec: ValidationSpec): Excel.DataValidationRule |
   }
 }
 
-function writeValidation(range: Excel.Range, spec: ValidationSpec | null): void {
+/** Custom rule text for "any number" / "any whole number" (relative to the top-left cell). */
+export function unboundedNumberFormula(kind: "decimal" | "wholeNumber", topLeft: string): string {
+  return kind === "decimal" ? `=ISNUMBER(${topLeft})` : `=AND(ISNUMBER(${topLeft}),${topLeft}=INT(${topLeft}))`;
+}
+
+function writeValidation(range: Excel.Range, spec: ValidationSpec | null, topLeft = "A1"): void {
   range.dataValidation.clear();
   if (!spec) return;
-  const rule = validationRule(spec);
+  const rule = validationRule(spec, topLeft);
   if (!rule) return;
   range.dataValidation.rule = rule;
   range.dataValidation.ignoreBlanks = true;

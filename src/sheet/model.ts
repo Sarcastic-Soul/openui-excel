@@ -74,6 +74,10 @@ function setDiff<T>(before: Set<T> | undefined, after: Set<T>) {
  * checkboxes, merges) go first, then layout and cells, then the objects that need the new cells
  * (merges, tables need their header values, charts their data, names their target).
  */
+function hasContent(s: SheetContent): boolean {
+  return !!(s.cells.size || s.tables.size || s.charts.size || s.validations.size || s.merges.size || s.checkboxes.size || s.colWidths.size || s.rowHeights.size);
+}
+
 /** Whether Table.resize can turn one table range into the other (same top-left and width). */
 function resizable(from: string, to: string): boolean {
   const [a, b] = [parseRange(from), parseRange(to)];
@@ -96,18 +100,23 @@ export function diffModels(prev: WorkbookModel | null, next: WorkbookModel): She
 
   let first = true;
   for (const [sheet, after] of next.sheets) {
+    // The first sheet (the UI) always exists. Others (OpenUI Data) are created only once they
+    // have something on them, and then stay.
+    const isFirst = first;
+    first = false;
     const before = prev?.sheets.get(sheet);
-    if (!before || before.gridlines !== after.gridlines || before.tabColor !== after.tabColor) {
+    const wasLive = !!before && (isFirst || hasContent(before));
+    if (!wasLive && !isFirst && !hasContent(after)) continue;
+    if (!wasLive || before.gridlines !== after.gridlines || before.tabColor !== after.tabColor) {
       writes.push({
         op: "sheet",
         sheet,
-        reset: !prev,
+        reset: !prev || !wasLive,
         gridlines: after.gridlines,
         ...(after.tabColor ? { tabColor: after.tabColor } : {}),
-        ...(!prev && first ? { activate: true } : {}),
+        ...(!prev && isFirst ? { activate: true } : {}),
       });
     }
-    first = false;
 
     const charts = mapDiff(before?.charts, after.charts);
     for (const name of charts.removed) removals.push({ op: "chart", sheet, name, spec: null });

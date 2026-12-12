@@ -1,10 +1,15 @@
 // Excel behaviors the fake workbook copies, so the renderer is tested against them.
 import { describe, expect, it } from "vitest";
-import { groupRuns } from "../src/office/office-workbook";
+import { createDemoTools } from "../demo/tools";
+import { Session } from "../src/app/session";
+import { FakeWorkbook } from "../src/fake/fake-workbook";
+import { unboundedNumberFormula } from "../src/office/office-workbook";
+import { BYTE_BUDGET, estimateBytes, groupRuns, sliceRuns } from "../src/office/slices";
 import { excelRef } from "../src/sheet/address";
-import { excelCoerces } from "../src/sheet/coercion";
+import { excelCoerces, excelValue } from "../src/sheet/coercion";
 import { diffModels, emptyModel, emptySheet } from "../src/sheet/model";
-import { demo, mount } from "./helpers";
+import type { CellSpec } from "../src/sheet/types";
+import { demo, mount, settle } from "./helpers";
 
 describe("active sheet", () => {
   it("the UI sheet is active after the first render, not the data sheet", async () => {
@@ -117,5 +122,98 @@ describe("batching for Excel on the web", () => {
     const rows = Array.from({ length: 300 }, (_, i) => i);
     const t = await mount(`root = Table([Col("N", [${rows.join(",")}], "number"), Col("Label", [${rows.map((r) => `"r${r}"`).join(",")}])])`);
     expect(t.sheet().tables.get("tbl_root")?.range).toBe("B2:C302");
+  });
+});
+
+describe("round two: events, merged buttons, text, size", () => {
+  it("a value typed while a batch is being written is not lost", async () => {
+    const t = await mount(demo("planner"));
+    t.workbook.latencyMs = 30;
+    const units = t.named("state_units");
+    const price = t.named("state_price");
+    t.workbook.edit(units, 200, "OpenUI"); // starts a batch
+    await new Promise((r) => setTimeout(r, 5));
+    t.workbook.edit(price, 30, "OpenUI"); // typed during the batch: no event from Excel
+    await settle(t.renderer, 12);
+    expect(t.workbook.find("$6000", "OpenUI")).not.toBeNull();
+  });
+
+  it("a click on any cell of a merged button presses it", async () => {
+    const t = await mount(demo("planner"));
+    const anchor = t.workbook.find("Explain this plan", "OpenUI")!;
+    const merge = [...t.sheet().merges].find((m) => m.startsWith(`${anchor}:`))!;
+    expect(merge).toBeDefined();
+    t.workbook.click(merge.split(":")[1], "OpenUI");
+    await t.renderer.settled();
+    expect(t.events).toHaveLength(1);
+  });
+
+  it("error text, comma decimals and formula-like text stay text, without a visible apostrophe", async () => {
+    for (const s of ["#N/A", "#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "1,5", "=A1", "+12%", "-.5"]) expect(excelCoerces(s), s).toBe(true);
+    expect(excelValue("+12%", "@")).toBe("+12%");
+    expect(excelValue("=x", "@")).toBe("=x");
+    expect(excelValue("+12%")).toBe("'+12%");
+    const t = await mount('root = Stack([TextContent("#N/A"), TextContent("1,5"), TextContent("=A1")])');
+    for (const s of ["#N/A", "1,5", "=A1"]) {
+      const cell = t.sheet().cells.get(t.workbook.find(s, "OpenUI")!)!;
+      expect(cell.format?.numberFormat, s).toBe("@");
+    }
+  });
+
+  it("text over Excel's 32,767-character cell limit is cut, not refused", async () => {
+    const t = await mount(`root = Stack([TextContent("${"x".repeat(40000)}")])`);
+    const longest = Math.max(...Object.values(t.workbook.values("OpenUI")).map((v) => String(v).length));
+    expect(longest).toBe(32767);
+  });
+
+  it("requests are cut by estimated size, even for huge cells", () => {
+    const border = { color: "#000000" };
+    const cells: [string, CellSpec][] = [];
+    for (let r = 2; r < 2002; r++)
+      for (const c of ["B", "C", "D", "E", "F", "G"]) cells.push([`${c}${r}`, { value: "y".repeat(300), format: { bold: r % 2 === 0, borders: { top: border, bottom: border } } }]);
+    for (let r = 2; r < 202; r++) cells.push([`H${r}`, { value: "z".repeat(32000) }]);
+    const slices = sliceRuns(groupRuns(cells));
+    expect(slices.length).toBeGreaterThan(3);
+    for (const slice of slices) {
+      const bytes = slice.reduce((n, run) => n + estimateBytes(run), 0);
+      expect(bytes <= BYTE_BUDGET || slice.length === 1).toBe(true);
+    }
+    expect(slices.flat().reduce((n, run) => n + run.rows, 0)).toBe(cells.length);
+  });
+
+  it("the data sheet is created only when something goes on it", async () => {
+    const t = await mount('root = Stack([TextContent("hi")])');
+    expect(t.workbook.sheets.has("OpenUI Data")).toBe(false);
+    const p = await mount(demo("planner"));
+    expect(p.workbook.sheets.has("OpenUI Data")).toBe(true);
+  });
+
+  it("IMAGE only for https; other URLs become a link", async () => {
+    const t = await mount('root = Stack([Image("Logo", "http://example.com/logo.png"), Image("Chart", "https://example.com/c.png")])');
+    const cells = [...t.sheet().cells.values()];
+    expect(cells.find((c) => c.formula?.startsWith("=IMAGE("))?.formula).toContain("https://example.com/c.png");
+    expect(cells.find((c) => c.link === "http://example.com/logo.png")).toBeDefined();
+  });
+
+  it("number rules without bounds are custom rules, not made-up limits", () => {
+    expect(unboundedNumberFormula("decimal", "B5")).toBe("=ISNUMBER(B5)");
+    expect(unboundedNumberFormula("wholeNumber", "B5")).toBe("=AND(ISNUMBER(B5),B5=INT(B5))");
+  });
+
+  it("unresolved references are reported with the errors", async () => {
+    const t = await mount('root = Stack([TextContent(nothere), TextContent("ok")])');
+    expect(t.errors().some((e) => (e.code as string) === "unresolved-reference" && e.message.includes("nothere"))).toBe(true);
+  });
+
+  it("every new replay activates the UI sheet; a follow-up does not", async () => {
+    const workbook = new FakeWorkbook();
+    const session = new Session(workbook, {}, createDemoTools(1));
+    await session.replay(demo("planner"), { chunkSize: 400, delayMs: 0 });
+    workbook.activeSheet = "Sheet1";
+    await session.replay(demo("loan"), { chunkSize: 400, delayMs: 0 });
+    expect(workbook.activeSheet).toBe("OpenUI");
+    workbook.activeSheet = "Sheet1";
+    await session.replayEdit('header = CardHeader("Edited")\n', { chunkSize: 400, delayMs: 0 });
+    expect(workbook.activeSheet).toBe("Sheet1");
   });
 });

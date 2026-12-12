@@ -22,10 +22,18 @@ const PATTERNS: RegExp[] = [
   /^\s*\d{1,2}\s*[ap]m\s*$/i,
   // booleans
   /^\s*(true|false)\s*$/i,
+  // comma decimals ("1,5": a number in comma-decimal locales, 15 in en-US)
+  /^\s*[-+]?\d+,\d+\s*$/,
 ];
+
+/** Error values Excel stores as errors, not text. */
+const ERRORS = /^\s*#(N\/A|REF!|DIV\/0!|VALUE!|NAME\?|NUM!|NULL!|SPILL!|CALC!|FIELD!|BLOCKED!|CONNECT!|BUSY!|UNKNOWN!|GETTING_DATA)\s*$/i;
 
 /** Whether Excel would store this text as something other than text in a General cell. */
 export function excelCoerces(text: string): boolean {
+  // "=..." would be stored as a formula.
+  if (text.length > 1 && text.startsWith("=")) return true;
+  if (ERRORS.test(text)) return true;
   if (!/\d|true|false/i.test(text)) return false;
   return PATTERNS.some((p) => p.test(text));
 }
@@ -34,8 +42,10 @@ export function excelCoerces(text: string): boolean {
  * Roughly what Excel stores for coercible text (the fake uses it; exact values do not matter,
  * only that the text is lost).
  */
-export function coerceLikeExcel(text: string): number | boolean {
+export function coerceLikeExcel(text: string): number | boolean | string {
   const t = text.trim();
+  if (text.startsWith("=")) return "#NAME?";
+  if (ERRORS.test(t)) return t.toUpperCase();
   if (/^(true|false)$/i.test(t)) return t.toLowerCase() === "true";
   const iso = /^(\d{4})-(\d{1,2})-(\d{1,2})$/.exec(t);
   if (iso) return Math.round(Date.UTC(+iso[1], +iso[2] - 1, +iso[3]) / 86400000) + 25569;
@@ -47,4 +57,18 @@ export function coerceLikeExcel(text: string): number | boolean {
   }
   // a date or time in another form: some serial number
   return 45000;
+}
+
+/** Excel's limit on the characters in one cell. */
+export const MAX_CELL_TEXT = 32767;
+
+/**
+ * The value to send in range.values. Text that would read as a formula gets a leading
+ * apostrophe, unless the cell has the text format "@" (there the apostrophe would show).
+ */
+export function excelValue(value: unknown, numberFormat?: string): string | number | boolean {
+  const v = value ?? "";
+  if (typeof v !== "string") return v as number | boolean;
+  if (numberFormat === "@") return v;
+  return /^[=+@-]/.test(v) && v.length > 1 && !/^-\d/.test(v) ? `'${v}` : v;
 }

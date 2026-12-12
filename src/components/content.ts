@@ -191,6 +191,12 @@ export function image(scope: PaintScope, box: Box, src: string, alt: string, row
     scope.canvas.span(box, alt ? `[image: ${alt}]` : "[image]", { italic: true, color: theme.faint });
     return 1;
   }
+  if (!/^https:\/\//i.test(src)) {
+    // IMAGE() loads only https URLs; anything else (http, data:, relative) becomes a link.
+    const safe = /^http:\/\//i.test(src) ? { link: src } : {};
+    scope.canvas.span(box, alt ? `[image: ${alt}]` : "[image]", { italic: true, color: theme.faint, ...(safe.link ? { underline: true } : {}) }, safe);
+    return 1;
+  }
   scope.canvas.cell(box.col, box.row, {
     formula: imageFormula(src, alt),
     value: alt || src,

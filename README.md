@@ -68,20 +68,24 @@ It has two implementations: `OfficeWorkbook` (Office.js) and `FakeWorkbook` (in 
 - Text such as `007`, `1/2`, `12%`, `$3,000` or `2024-01-05` written to a General cell turns into a number or date. The renderer gives such text the text format `@`, and the Office port sets the number format before the value.
 - Names come back as `=OpenUI!$C$5`, without the quotes we write; both sides are compared after normalizing.
 - Adding or resetting a sheet does not activate it. Only the `OpenUI` sheet is activated, once, on the first render.
-- A mouse click on a cell fires every time; moving the selection with arrows, Tab or Enter only changes the selection.
+- A mouse click on a cell fires every time, and inside a merged button it may name any cell of the merge (the renderer maps it to the button); moving the selection with arrows, Tab or Enter only changes the selection.
 - Removing a table (convert to range, then clear formats) keeps its values and drops its formats, so the renderer rewrites those cells.
+- While a batch is being written, events are off, so a value typed then fires no edit. After each batch the port reads the input cells back and reports what changed (a value typed mid-batch is not lost).
+- Error text (`#N/A`, `#REF!`...), comma decimals (`1,5`) and text starting with `=` are converted too; they also get `@`, and a text cell never gets the leading apostrophe (it would show).
+- A cell holds at most 32,767 characters; longer text is cut with `…`.
 
 All tests run against the fake.
 
 ## How it works
 
 - **Language behavior comes from `@openuidev/lang-core` 1.3.0.** `createRendererRuntime` parses, evaluates, holds state, runs `@` functions, actions, `Query` and `Mutation`. The sheet renderer is driven exactly like lang-core's headless driver: render, commit, re-render on store changes.
-- **Paint, diff, apply.** Each render paints the whole answer into a workbook model (cells, merges, tables, charts, validations, checkboxes, names), diffs it against what Excel already has, and sends only the changes as one batch. While a stream is coming in, renders are coalesced, so a 2,500-character answer arrives in about 20 to 40 batches.
+- **Paint, diff, apply.** Each render paints the whole answer into a workbook model (cells, merges, tables, charts, validations, checkboxes, names), diffs it against what Excel already has, and sends only the changes as one batch. While a stream is coming in, renders are coalesced: replaying the ~2,500-character planner at the default speed takes 61 batches against the in-memory workbook and 46 when each batch takes 80 ms (the budget answer, whose statements arrive in bigger pieces: 28 and 25).
 - **Stable layout.** Every element gets a range from a fixed 8-column grid (columns B to I). Columns A and J are margins; the `$variable` panel starts at K. A cell keeps its address as more of the answer streams in. Chart data and dropdown lists go to a second sheet, `OpenUI Data`, in column bands that stay put.
 - **State in the workbook.** A `$variable` bound to an input is a named cell (`state_<name>`) styled with Excel's own *Input* cell style. Unbound `$variables` get a named cell in the state panel. Form fields without a binding get `form_<form>_<field>`. User edits go to `view.setFieldValue` / `resolveStateField` like react-lang's hooks; the runtime re-evaluates and the changed cells are rewritten.
 - **Buttons.** A button is a styled cell. A single mouse click on it (`worksheet.onSingleClicked`, ExcelApi 1.10) runs `triggerAction` with the form name, like react-ui. Keyboard moves never press a button. A double click counts once. On Excel without click events, selecting the cell presses it, and the selection then moves to column A of the same row (no scroll jump) so the button can be pressed again. Buttons and inputs do nothing while the answer is still streaming, as in react-ui.
 - **Follow-ups edit in place.** A follow-up (a `@ToAssistant` button's "Send to model", or Generate with "Edit the current sheet") asks the model in lang-core's edit mode: it answers with only the statements that change. `mergeStatements` folds them into the program and the same renderer draws the result, so only the changed cells are written and typed values stay. **Follow-up** in the task pane replays a saved edit (`demo/patches/planner.oui`) without a model call.
-- **Big answers.** Each batch is one `Excel.run`, synced every ~400 cells so a request stays well under Excel on the web's 5 MB limit. A column of cells with the same format is written as one range (one values array, one format). Batches over 200 cells suspend screen updating.
+- **Big answers.** Each batch is one `Excel.run`. The port estimates each write's request size (about 110 bytes per property set plus the text) and syncs before a slice passes 1.5 MB, well under Excel on the web's 5 MB limit; a run of huge cells is split until it fits (`src/office/slices.ts`). A column of cells with the same format is written as one range, at most 500 rows. In batches over 200 cells, screen updating is suspended for each write slice. Events are turned back on in a request of their own, even when a batch fails.
+- **Sheets.** Only `OpenUI` is activated, on every new Replay or Generate (not on follow-ups). `OpenUI Data` is created only when a chart or dropdown list needs it. Both are tracked by worksheet id, so renaming them does not break the add-in.
 
 ### Formulas: when an expression becomes a real Excel formula
 
@@ -117,7 +121,7 @@ All 82 components of `openuiLibrary` from `@openuidev/react-ui` 0.20.3. The prop
 | MarkDownRenderer | Headings, bullets, numbered lists, quotes, code fences, rules; pipe tables become cells with a header border and a blank row under them. Inline marks are stripped; a `[link](url)` makes the cell a hyperlink. |
 | Callout, TextCallout | Band in Excel's Good / Bad / Neutral style colors with a thick left edge. A bound `visible` hides after 3 s like react-ui. |
 | CodeBlock | Consolas rows on a gray fill. |
-| Image, ImageBlock, ImageGallery | `=IMAGE(url, alt)` in a merged area (Excel's image-in-cell, Microsoft 365 only). Where the Excel build is older than ExcelApi 1.16, the cell is a link to the picture instead. Gallery: a grid of them with captions. |
+| Image, ImageBlock, ImageGallery | `=IMAGE(url, alt)` in a merged area (Excel's image-in-cell, Microsoft 365 only, https URLs only). Other URLs, and Excel builds older than ExcelApi 1.16, get a link to the picture instead. Gallery: a grid of them with captions. |
 | Separator | Thin bottom border across the box. |
 | Table, Col | A real Excel table (`TableStyleMedium7`), header plus rows, number formats for number columns, columns grown to fit like AutoFit. Tags become colored cells, buttons become clickable cells. Shows "Loading…" while its query runs. |
 | EditableTable | Excel table with per-column validation (list for `select`, decimal for `number`, date format, URL rule). Edited cells turn yellow; "Save changes" writes the form field and fires the action; "Reset" drops edits. |
@@ -150,11 +154,13 @@ All 82 components of `openuiLibrary` from `@openuidev/react-ui` 0.20.3. The prop
 | SnippetCardBlock, OverviewCardBlock, ContextCardBlock, CompositeCardBlock, VisualCardBlock and their items | Card grids, up to 4 per row; every cell of a card is clickable when the block has an action. |
 | Text, BoldText, IconText, ImageText, ImageTextLarge, MetricIndicatorInline, MetricIndicatorWithStrikethrough | Card parts as formatted cells; trends as ▲ / ▼ in green / red; strikethrough for the old price. |
 
-Unknown components draw `[Name]` and still draw any components passed to them; the `unknown-component` error is still reported. (lang-core would drop them, and a parent left with no valid children drops too, down to an empty sheet. The renderer rewrites `Foo(...)` to a placeholder before parsing; `placeholders: false` turns this off.) A component with a broken reference is dropped as the spec says, and the rest still draws. If nothing valid is left, the sheet says so and lists the errors instead of staying blank. A component that throws draws a short note and is reported through the runtime's render errors.
+Unknown components draw `[Name]` and still draw any components passed to them; the `unknown-component` error is still reported. (lang-core would drop them, and a parent left with no valid children drops too, down to an empty sheet. The renderer rewrites `Foo(...)` to a placeholder before parsing; `placeholders: false` turns this off.) A component with a broken reference is dropped as the spec says, and the rest still draws; each unresolved reference is listed with the errors in the task pane. If nothing valid is left, the sheet says so and lists the errors instead of staying blank. A component that throws draws a short note and is reported through the runtime's render errors.
 
-`@OpenUrl` opens only `http:` and `https:` URLs, through `Office.context.ui.openBrowserWindow` inside Office.
+`@OpenUrl` opens only `http:` and `https:` URLs, through `Office.context.ui.openBrowserWindow` where Office supports it (`OpenBrowserWindowApi` 1.1).
 
-**Requirements:** ExcelApi 1.9 (Excel on the web, Microsoft 365, Excel 2021). Used when present: 1.10 (click events), 1.13 (table resize), 1.16 (`IMAGE`), 1.18 (cell checkboxes; a TRUE/FALSE dropdown otherwise).
+Number rules with no bounds are custom rules (`=ISNUMBER(B5)`), not made-up limits.
+
+**Requirements:** ExcelApi 1.9 (Excel on the web, Microsoft 365, Excel 2021). Used when present: 1.10 (click events; on 1.9 alone, selecting a button cell presses it), 1.13 (table resize), 1.16 (`IMAGE`), 1.18 (cell checkboxes; a TRUE/FALSE dropdown otherwise).
 
 ## Conformance and tests
 
@@ -167,11 +173,11 @@ Unknown components draw `[Name]` and still draw any components passed to them; t
 | Streaming equals one render, at sheet level (every fixture, 7-character chunks) | 58 / 58 |
 | All 82 components draw without errors, with the expected Excel object | 50 cases cover 82 / 82 |
 | Demo programs: state edits, dropdowns, buttons, tabs, mutation, form rules, streaming | 15 |
-| Excel behaviors in the fake (coercion, names, active sheet, clicks, tables, 300-row table) | 11 |
+| Excel behaviors in the fake (coercion, names, active sheet, clicks, merged buttons, edits during a batch, tables, request size, cell limit, data sheet, IMAGE) | 21 |
 | Follow-up edits in place, placeholders, links, number formats | 7 |
 | Library spec identical to react-ui 0.20.3, addresses, diff, fake, formula rules | 7 |
 | xlsx export read back by exceljs; LibreOffice recalculation matches the runtime | 2 |
-| **`npm test` total** | **337 passed** |
+| **`npm test` total** | **347 passed** |
 | Browser preview end to end (`npm run e2e`, Playwright) | 12 / 12 |
 | Manifest (`npm run validate:manifest`, Microsoft's validator) | valid |
 

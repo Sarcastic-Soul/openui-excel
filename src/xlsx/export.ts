@@ -57,6 +57,14 @@ export function toXlsx(model: WorkbookModel, options: ExportOptions = {}): Excel
         prompt: v.prompt,
       };
       let dv: ExcelJS.DataValidation | null = null;
+      if ((r.kind === "decimal" || r.kind === "wholeNumber") && r.min === undefined && r.max === undefined) {
+        // Any number: a custom rule on each cell, no made-up bound.
+        for (const a of cellsOf(range)) {
+          const formula = r.kind === "decimal" ? `ISNUMBER(${a})` : `AND(ISNUMBER(${a}),${a}=INT(${a}))`;
+          ws.getCell(a).dataValidation = { ...base, type: "custom", formulae: [formula] };
+        }
+        continue;
+      }
       if (r.kind === "list") dv = { ...base, type: "list", formulae: [r.source.startsWith("=") ? r.source.slice(1) : `"${r.source}"`] };
       else if (r.kind === "decimal" || r.kind === "wholeNumber" || r.kind === "textLength")
         dv = {
@@ -67,7 +75,7 @@ export function toXlsx(model: WorkbookModel, options: ExportOptions = {}): Excel
             ? { operator: "between", formulae: [r.min, r.max] }
             : r.max !== undefined
               ? { operator: "lessThanOrEqual", formulae: [r.max] }
-              : { operator: "greaterThanOrEqual", formulae: [r.min ?? (r.kind === "textLength" ? 0 : -1e15)] }),
+              : { operator: "greaterThanOrEqual", formulae: [r.min ?? 0] }),
         };
       else if (r.kind === "custom") dv = { ...base, type: "custom", formulae: [r.formula.replace(/^=/, "")] };
       if (dv) for (const a of cellsOf(range)) ws.getCell(a).dataValidation = dv;

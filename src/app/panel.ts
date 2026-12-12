@@ -207,6 +207,8 @@ function openUrl(raw: string): void {
     return;
   }
   const office = (globalThis as { Office?: typeof Office }).Office;
-  if (office?.context?.ui?.openBrowserWindow) office.context.ui.openBrowserWindow(url);
+  if (office?.context?.ui?.openBrowserWindow && office.context.requirements?.isSetSupported("OpenBrowserWindowApi", "1.1")) {
+    office.context.ui.openBrowserWindow(url);
+  }
   else window.open(url, "_blank", "noopener,noreferrer");
 }

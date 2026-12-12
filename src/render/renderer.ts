@@ -27,7 +27,8 @@ import {
   type ToolProviderInput,
 } from "@openuidev/lang-core/runtime";
 import { cellValue } from "../components/util";
-import { excelCoerces } from "../sheet/coercion";
+import { cellAddress, inRange, parseCell, parseRange } from "../sheet/address";
+import { excelCoerces, MAX_CELL_TEXT } from "../sheet/coercion";
 import { markUnknown, withPlaceholder } from "./placeholders";
 import { toExcelFormula, type StateCell } from "../formulas/translate";
 import { excelLibrary } from "../library";
@@ -195,20 +196,34 @@ export class SheetRenderer {
     this.requestFlush();
   }
 
-  /** The runtime sees placeholders, so report the unknown components as lang-core would. */
+  /**
+   * Problems lang-core does not report as errors, reported with them once the stream ends:
+   * unknown components (the runtime sees placeholders) and unresolved references (dropped
+   * silently otherwise).
+   */
   private reportUnknown(text: string | null): void {
     const names = new Set<string>();
     if (!this.streaming && text !== this.response && text !== null) {
       for (const m of text.matchAll(/UnknownComponent\("([A-Za-z0-9_]+)"/g)) names.add(m[1]);
     }
-    const errors = [...names].map(
-      (component): OpenUIError => ({
-        source: "parser",
-        code: "unknown-component",
-        component,
-        message: `Unknown component "${component}", drawn as [${component}]`,
-      }),
-    );
+    const unresolved = this.streaming ? [] : (this.runtime.getParseResult()?.meta.unresolved ?? []);
+    const errors = [
+      ...[...names].map(
+        (component): OpenUIError => ({
+          source: "parser",
+          code: "unknown-component",
+          component,
+          message: `Unknown component "${component}", drawn as [${component}]`,
+        }),
+      ),
+      ...unresolved.map(
+        (ref): OpenUIError => ({
+          source: "parser",
+          code: "unresolved-reference" as OpenUIError["code"],
+          message: `Unresolved reference "${ref}": nothing defines it, so what uses it was left out`,
+        }),
+      ),
+    ];
     const key = JSON.stringify(errors);
     if (key === this.unknownKey) return;
     this.unknownKey = key;
@@ -243,6 +258,8 @@ export class SheetRenderer {
         await this.port.apply(ops);
         this.batches++;
         this.options.onApplied?.({ ops, batch: this.batches });
+        // Input cells the port checks after a batch for edits made while it was writing.
+        this.port.watch?.(this.sheetName, [...this.controls.keys()]);
       }
       this.applied = canvas.model;
       for (const effect of effects) effect();
@@ -359,8 +376,21 @@ export class SheetRenderer {
 
   private lastClick = { address: "", at: 0 };
 
-  private handleClick(at: CellSelection, bySelection: boolean): void {
-    if (at.sheet !== this.sheetName) return;
+  private anchorOf(address: string): string {
+    const merges = this.applied?.sheets.get(this.sheetName)?.merges;
+    if (!merges?.size) return address;
+    const cell = parseCell(address);
+    for (const m of merges) {
+      const r = parseRange(m);
+      if (inRange(cell, r)) return cellAddress(r.col, r.row);
+    }
+    return address;
+  }
+
+  private handleClick(selection: CellSelection, bySelection: boolean): void {
+    if (selection.sheet !== this.sheetName) return;
+    // Excel may report any cell of a merged button: use the merge's top-left cell.
+    const at = { ...selection, address: this.anchorOf(selection.address) };
     const clickable = this.clickables.get(at.address);
     if (!clickable) return;
     // A double click or a repeated event is one press.
@@ -417,7 +447,9 @@ function normalize(model: WorkbookModel): void {
         for (const k of Object.keys(format) as (keyof typeof format)[]) if (format[k] === undefined) delete format[k];
       }
       const clean = { ...spec, format };
-      // Text Excel would turn into a number, date or boolean keeps the text format.
+      // Excel refuses more than 32,767 characters in a cell.
+      if (typeof spec.value === "string" && spec.value.length > MAX_CELL_TEXT) clean.value = `${spec.value.slice(0, MAX_CELL_TEXT - 1)}…`;
+      // Text Excel would turn into a number, date, error or formula keeps the text format.
       if (typeof spec.value === "string" && !spec.formula && !format?.numberFormat && excelCoerces(spec.value)) {
         clean.format = { ...format, numberFormat: "@" };
       }
