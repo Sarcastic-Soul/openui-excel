@@ -11,6 +11,7 @@
     "typecheck": "tsc -p tsconfig.json",
     "test": "vitest run",
     "e2e": "tsx e2e/run.ts",
+    "demo": "tsx e2e/demo.ts",
     "vendor": "tsx scripts/vendor-library.ts",
     "validate:manifest": "office-addin-manifest validate manifest.xml",
     "certs": "office-addin-dev-certs install",
