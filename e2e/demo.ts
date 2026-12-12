@@ -6,12 +6,12 @@
  */
 import { mkdirSync } from "node:fs";
 import { chromium, type Page } from "playwright";
+import { BASE, launchOptions } from "./browser";
 
-const BASE = "http://localhost:5305";
 const OUT = "out/demo-video";
 mkdirSync(OUT, { recursive: true });
 
-const browser = await chromium.launch({ executablePath: "/usr/bin/google-chrome", args: ["--no-sandbox"] });
+const browser = await chromium.launch(launchOptions());
 const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, recordVideo: { dir: OUT, size: { width: 1440, height: 900 } } });
 const page = await context.newPage();
 const pause = (ms: number) => page.waitForTimeout(ms);

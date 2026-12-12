@@ -1,5 +1,7 @@
 # OpenUI for Excel
 
+Demo video: coming soon.
+
 An Excel add-in where a model's OpenUI Lang answer builds itself as a native, live spreadsheet while it streams: real tables, real charts, named state cells with data validation, and Excel formulas that keep working after the add-in closes.
 
 ![The planner answer drawn as a sheet](docs/screenshots/02-planner.png)
@@ -23,7 +25,12 @@ npm install
 npm run dev          # http://localhost:5305/preview.html (https when Office dev certs exist)
 ```
 
-Open `http://localhost:5305/preview.html`, pick a saved answer, press **Replay**. No key and no model call needed.
+Open `http://localhost:5305/preview.html`, pick a saved answer, press **Replay**. No key and no model call needed. `PORT=5400 npm run dev` uses another port (the add-in manifest points at 5305).
+
+Notes on `npm install`:
+
+- npm 11+ may say that install scripts were blocked for `esbuild` and `@openuidev/lang-core`. That is harmless here: esbuild's script only checks its binary (the platform build comes as an optional dependency, and Vite 8 builds with Rolldown), and lang-core's script only sends anonymous install telemetry.
+- Node 22 or newer.
 
 ## Usage
 
@@ -48,14 +55,23 @@ The renderer talks to the workbook through one small interface (`src/sheet/types
 
 ```ts
 interface WorkbookPort {
-  apply(ops: SheetOp[]): Promise<void>;          // one batch = one Excel.run + context.sync
+  apply(ops: SheetOp[]): Promise<void>;          // one batch = one Excel.run, synced in slices
   onEdit(listener: (edits: CellEdit[]) => void): () => void;
   onSelect(listener: (selection: CellSelection) => void): () => void;
+  onClick?(listener: (selection: CellSelection) => void): () => void;  // single mouse clicks
   select(sheet: string, address: string): Promise<void>;
 }
 ```
 
-It has two implementations: `OfficeWorkbook` (Office.js) and `FakeWorkbook` (in memory, strict about what Excel rejects: overlapping merges, tables over merges, bad names, values that fail validation). All tests run against the fake.
+It has two implementations: `OfficeWorkbook` (Office.js) and `FakeWorkbook` (in memory). The fake is strict about what Excel rejects (overlapping merges, tables over merges, bad names, values that fail validation) and copies the Excel behaviors that matter to the renderer, each with a test in `test/excel-behaviors.test.ts`:
+
+- Text such as `007`, `1/2`, `12%`, `$3,000` or `2024-01-05` written to a General cell turns into a number or date. The renderer gives such text the text format `@`, and the Office port sets the number format before the value.
+- Names come back as `=OpenUI!$C$5`, without the quotes we write; both sides are compared after normalizing.
+- Adding or resetting a sheet does not activate it. Only the `OpenUI` sheet is activated, once, on the first render.
+- A mouse click on a cell fires every time; moving the selection with arrows, Tab or Enter only changes the selection.
+- Removing a table (convert to range, then clear formats) keeps its values and drops its formats, so the renderer rewrites those cells.
+
+All tests run against the fake.
 
 ## How it works
 
@@ -63,7 +79,9 @@ It has two implementations: `OfficeWorkbook` (Office.js) and `FakeWorkbook` (in 
 - **Paint, diff, apply.** Each render paints the whole answer into a workbook model (cells, merges, tables, charts, validations, checkboxes, names), diffs it against what Excel already has, and sends only the changes as one batch. While a stream is coming in, renders are coalesced, so a 2,500-character answer arrives in about 20 to 40 batches.
 - **Stable layout.** Every element gets a range from a fixed 8-column grid (columns B to I). Columns A and J are margins; the `$variable` panel starts at K. A cell keeps its address as more of the answer streams in. Chart data and dropdown lists go to a second sheet, `OpenUI Data`, in column bands that stay put.
 - **State in the workbook.** A `$variable` bound to an input is a named cell (`state_<name>`) styled with Excel's own *Input* cell style. Unbound `$variables` get a named cell in the state panel. Form fields without a binding get `form_<form>_<field>`. User edits go to `view.setFieldValue` / `resolveStateField` like react-lang's hooks; the runtime re-evaluates and the changed cells are rewritten.
-- **Buttons.** A button is a styled cell. Selecting it runs `triggerAction` (with the form name, like react-ui), then moves the selection back so the same button can be clicked again. Buttons and inputs do nothing while the answer is still streaming, as in react-ui.
+- **Buttons.** A button is a styled cell. A single mouse click on it (`worksheet.onSingleClicked`, ExcelApi 1.10) runs `triggerAction` with the form name, like react-ui. Keyboard moves never press a button. A double click counts once. On Excel without click events, selecting the cell presses it, and the selection then moves to column A of the same row (no scroll jump) so the button can be pressed again. Buttons and inputs do nothing while the answer is still streaming, as in react-ui.
+- **Follow-ups edit in place.** A follow-up (a `@ToAssistant` button's "Send to model", or Generate with "Edit the current sheet") asks the model in lang-core's edit mode: it answers with only the statements that change. `mergeStatements` folds them into the program and the same renderer draws the result, so only the changed cells are written and typed values stay. **Follow-up** in the task pane replays a saved edit (`demo/patches/planner.oui`) without a model call.
+- **Big answers.** Each batch is one `Excel.run`, synced every ~400 cells so a request stays well under Excel on the web's 5 MB limit. A column of cells with the same format is written as one range (one values array, one format). Batches over 200 cells suspend screen updating.
 
 ### Formulas: when an expression becomes a real Excel formula
 
@@ -96,10 +114,10 @@ All 82 components of `openuiLibrary` from `@openuidev/react-ui` 0.20.3. The prop
 | Stack | Column: rows top to bottom with a blank row around blocks. Row: equal column shares side by side, wraps when narrow. |
 | Card | Outlined range; `sunk` adds a light fill, `clear` has no outline. |
 | CardHeader, InlineHeader, TextContent, Label | Text cells in sizes 9 to 18 pt; merged across the box, wrapped and row height grown for long text. Live formulas where possible. |
-| MarkDownRenderer | Headings, bullets, numbered lists, quotes, code fences, rules; pipe tables become cells with a header border. Inline markdown is stripped. |
+| MarkDownRenderer | Headings, bullets, numbered lists, quotes, code fences, rules; pipe tables become cells with a header border and a blank row under them. Inline marks are stripped; a `[link](url)` makes the cell a hyperlink. |
 | Callout, TextCallout | Band in Excel's Good / Bad / Neutral style colors with a thick left edge. A bound `visible` hides after 3 s like react-ui. |
 | CodeBlock | Consolas rows on a gray fill. |
-| Image, ImageBlock, ImageGallery | `=IMAGE(url, alt)` in a merged area (Excel's image-in-cell). Gallery: a grid of them with captions. |
+| Image, ImageBlock, ImageGallery | `=IMAGE(url, alt)` in a merged area (Excel's image-in-cell, Microsoft 365 only). Where the Excel build is older than ExcelApi 1.16, the cell is a link to the picture instead. Gallery: a grid of them with captions. |
 | Separator | Thin bottom border across the box. |
 | Table, Col | A real Excel table (`TableStyleMedium7`), header plus rows, number formats for number columns, columns grown to fit like AutoFit. Tags become colored cells, buttons become clickable cells. Shows "Loading…" while its query runs. |
 | EditableTable | Excel table with per-column validation (list for `select`, decimal for `number`, date format, URL rule). Edited cells turn yellow; "Save changes" writes the form field and fires the action; "Reset" drops edits. |
@@ -127,42 +145,53 @@ All 82 components of `openuiLibrary` from `@openuidev/react-ui` 0.20.3. The prop
 | Modal | Drawn inline as a framed section with a ✕ cell that sets `open` to false (a sheet has no overlay). |
 | Tag, TagBlock | Colored cells, one per tag. |
 | Icon | A Unicode symbol for common icon names. |
-| EntityList | Two-column list with header and footer rules, numbers right-aligned. |
+| EntityList | Two-column list with header and footer rules, numbers right-aligned with thousands separators. |
 | ListBlock, ListItem | Numbered or image rows; the action label is a clickable cell. |
 | SnippetCardBlock, OverviewCardBlock, ContextCardBlock, CompositeCardBlock, VisualCardBlock and their items | Card grids, up to 4 per row; every cell of a card is clickable when the block has an action. |
 | Text, BoldText, IconText, ImageText, ImageTextLarge, MetricIndicatorInline, MetricIndicatorWithStrikethrough | Card parts as formatted cells; trends as ▲ / ▼ in green / red; strikethrough for the old price. |
 
-Unknown components draw `[Name]`; a component that throws draws a short note and is reported through the runtime's render errors, and the rest of the sheet still draws.
+Unknown components draw `[Name]` and still draw any components passed to them; the `unknown-component` error is still reported. (lang-core would drop them, and a parent left with no valid children drops too, down to an empty sheet. The renderer rewrites `Foo(...)` to a placeholder before parsing; `placeholders: false` turns this off.) A component with a broken reference is dropped as the spec says, and the rest still draws. If nothing valid is left, the sheet says so and lists the errors instead of staying blank. A component that throws draws a short note and is reported through the runtime's render errors.
+
+`@OpenUrl` opens only `http:` and `https:` URLs, through `Office.context.ui.openBrowserWindow` inside Office.
+
+**Requirements:** ExcelApi 1.9 (Excel on the web, Microsoft 365, Excel 2021). Used when present: 1.10 (click events), 1.13 (table resize), 1.16 (`IMAGE`), 1.18 (cell checkboxes; a TRUE/FALSE dropdown otherwise).
 
 ## Conformance and tests
 
 | Check | Result |
 | --- | --- |
-| OpenUI 1.0 conformance, level 1 (program cases, `spec/fixtures/1.0`) | 59 / 59 |
+| OpenUI 1.0 conformance, level 1 on lang-core (program and validation cases, `spec/fixtures/1.0`) | 59 / 59 |
+| Level 1 through the sheet renderer: each program streamed into a `SheetRenderer`, its painted tree, errors, parse meta and state compared with `expected.json`; editing cases render `input.oui`, then stream `patch.oui` as a follow-up | 58 / 58 |
+| Every fixture program with the 82-component library: no throw, every batch accepted by the strict fake, no render errors | 58 / 58 |
 | Level 2 (interactions.json), run through the sheet renderer: typing into cells, clicking button cells | 12 / 12 |
 | Streaming equals one render, at sheet level (every fixture, 7-character chunks) | 58 / 58 |
 | All 82 components draw without errors, with the expected Excel object | 50 cases cover 82 / 82 |
 | Demo programs: state edits, dropdowns, buttons, tabs, mutation, form rules, streaming | 15 |
+| Excel behaviors in the fake (coercion, names, active sheet, clicks, tables, 300-row table) | 11 |
+| Follow-up edits in place, placeholders, links, number formats | 7 |
 | Library spec identical to react-ui 0.20.3, addresses, diff, fake, formula rules | 7 |
 | xlsx export read back by exceljs; LibreOffice recalculation matches the runtime | 2 |
-| **`npm test` total** | **203 passed** |
-| Browser preview end to end (`npm run e2e`, Playwright + Chrome) | 10 / 10 |
+| **`npm test` total** | **337 passed** |
+| Browser preview end to end (`npm run e2e`, Playwright) | 12 / 12 |
 | Manifest (`npm run validate:manifest`, Microsoft's validator) | valid |
 
 The fixtures are copied from the OpenUI repo (MIT) into `test/fixtures/1.0`. The level 1 runner is lang-core's own, pointed at the installed package.
 
 ```bash
 npm run typecheck && npm test && npm run build
-npm run e2e                  # needs Chrome at /usr/bin/google-chrome
-npm run validate:manifest
-npm run xlsx -- planner      # writes out/planner.xlsx
+npx playwright install chromium   # once, for the e2e checks
+npm run e2e                       # or CHROME_PATH=/usr/bin/google-chrome npm run e2e
+npm run validate:manifest         # calls Microsoft's online validator, so it needs the network
+npm run xlsx -- planner           # writes out/planner.xlsx
 ```
+
+The xlsx test recalculates with LibreOffice when `soffice` is installed and is skipped otherwise.
 
 ## Demo: replay and live
 
 **Replay (no model call).** `npm run dev`, open `http://localhost:5305/preview.html`, pick an answer, press Replay. `?replay=planner&speed=slow` starts one on load. Saved answers live in `demo/programs/*.oui`: planner, tickets, showcase, signup, loan, and budget (a real answer from the model, saved from one live call).
 
-**Live.** The dev server reads `THESYS_API_KEY` from `../app/.env` (override with `OPENUI_EXCEL_ENV=<path>`) inside the server process only and streams from OpenUI Gateway (`https://api.thesys.dev/v1`, model `google/gemini-4-hydrogen-free`) at `/api/chat`. The key never reaches the browser. The system prompt is lang-core's `generateSystemPrompt` for the full library plus the demo tools. A counter in `.scratch/` caps live calls at 5 per day (`OPENUI_EXCEL_DAILY_LIMIT`). Type a prompt in the task pane and press Generate; a `@ToAssistant` button offers "Send to model" to continue the conversation.
+**Live.** Get an OpenUI Gateway key in the Thesys console (https://console.thesys.dev), then either `export THESYS_API_KEY=...` or `cp .env.example .env` and fill it in (`.env` is gitignored), and run `npm run dev`. The dev server reads the key inside its own process only and streams from OpenUI Gateway (`https://api.thesys.dev/v1`, model `google/gemini-4-hydrogen-free`) at `/api/chat`. The key never reaches the browser. The system prompt is lang-core's `generateSystemPrompt` for the full library plus the demo tools (edit mode for follow-ups). A counter in `.scratch/` caps live calls at 5 per day (`OPENUI_EXCEL_DAILY_LIMIT`). Type a prompt in the task pane and press Generate; a `@ToAssistant` button offers "Send to model", which continues in edit mode and patches the sheet in place.
 
 **Demo scenario for a screen recording** (`npm run demo` plays it with a visible mouse and saves a video to `out/demo-video/`):
 
@@ -172,6 +201,7 @@ npm run xlsx -- planner      # writes out/planner.xlsx
 4. Click "Explain this plan": the action appears in the task pane.
 5. Replay "Support desk", click Close on T-101: the mutation runs, the table reloads without it.
 6. Replay "Budget tracker", type 1500 into Food: the callout formula updates to the new remaining amount.
+7. Replay "Sales planner", press **Follow-up**: a saved edit-mode answer streams in; the header and KPI row change, a margin card appears, and the rest of the sheet keeps its cells.
 
 ## Run it inside Excel (needs your Microsoft account)
 
@@ -190,7 +220,10 @@ Checklist once it is open:
 - [ ] The name box shows `state_units` on the Units cell; Formulas > Name Manager lists the `state_` names.
 - [ ] Typing 200 in Units changes both totals; the total cell's formula reads `="$"&(state_units*state_price)`.
 - [ ] The Region cell has a dropdown; picking North redraws the chart (a real Excel chart you can select) and the table (a real Excel table).
-- [ ] Clicking "Explain this plan" adds an event in the task pane.
+- [ ] The `OpenUI` sheet is the active one after the first replay.
+- [ ] Clicking "Explain this plan" adds an event in the task pane; moving onto it with the arrow keys does not.
+- [ ] Text that only looks like a number or date (Excel would turn `12%` into 0.12 and `2024-01-05` into a serial) shows as written: such cells have the `@` (Text) number format.
+- [ ] Press **Follow-up** after "Sales planner": no sheet reset, only the changed parts redraw.
 - [ ] Replay "Signup form": the Topics cells are real checkboxes (Excel builds with cell checkboxes) and toggling one works.
 - [ ] Close the task pane and change `state_price`: the totals still recalculate.
 - [ ] If anything fails, the task pane console (F12 in the browser) shows the batch that failed; the add-in applies a failed batch again op by op and skips the op that Excel refused.
@@ -206,11 +239,11 @@ src/formulas/     OpenUI expression -> Excel formula
 src/sheet/        workbook model, diff to ops, the WorkbookPort interface
 src/fake/         in-memory workbook used by tests and the preview
 src/office/       WorkbookPort over Office.js
-src/app/          task pane and session (replay, live), shared by Excel and the preview
+src/app/          task pane and session (replay, live, follow-up edits), shared by Excel and the preview
 src/preview/      Excel-like grid drawing the fake workbook, charts as SVG
 src/xlsx/         .xlsx export with exceljs
 server/           /api/chat for live mode (Vite dev-server plugin)
-demo/             saved answers and demo tools (Query / Mutation)
+demo/             saved answers, a saved follow-up patch, demo tools (Query / Mutation)
 test/             unit, component, conformance and xlsx tests
 e2e/              Playwright checks and the demo recorder
 ```

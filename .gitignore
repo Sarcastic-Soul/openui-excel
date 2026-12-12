@@ -9,3 +9,4 @@ playwright-report/
 out/
 *.log
 .scratch/
+!.env.example
