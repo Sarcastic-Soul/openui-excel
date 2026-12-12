@@ -257,7 +257,10 @@ export class Canvas {
     this.data.cells.set(cellAddress(col, 0), { value: title, format: { bold: true, color: theme.muted } });
     rows.forEach((r, i) =>
       r.forEach((value, j) => {
-        if (value !== null && value !== "") this.data.cells.set(cellAddress(col + j, i + 1), { value });
+        if (value === null || value === "") return;
+        // Numbers in the data bands read like the UI: thousands separators.
+        const numberFormat = typeof value === "number" ? (Number.isInteger(value) ? "#,##0" : "#,##0.00##") : undefined;
+        this.data.cells.set(cellAddress(col + j, i + 1), numberFormat ? { value, format: { numberFormat } } : { value });
       }),
     );
     for (let j = 0; j < width; j++) this.data.colWidths.set(col + j, 110);

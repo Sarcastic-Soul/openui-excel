@@ -21,6 +21,8 @@ export function toXlsx(model: WorkbookModel, options: ExportOptions = {}): Excel
   const book = new ExcelJS.Workbook();
   book.creator = "OpenUI for Excel";
   for (const [name, sheet] of model.sheets) {
+    // A blank default sheet (the fake's "Sheet1") is left out.
+    if (!sheet.cells.size && !sheet.tables.size && !sheet.charts.size) continue;
     const ws = book.addWorksheet(name, {
       properties: sheet.tabColor ? { tabColor: { argb: argb(sheet.tabColor) } } : {},
       views: [{ showGridLines: sheet.gridlines }],
@@ -60,8 +62,12 @@ export function toXlsx(model: WorkbookModel, options: ExportOptions = {}): Excel
         dv = {
           ...base,
           type: r.kind === "wholeNumber" ? "whole" : r.kind,
-          operator: "between",
-          formulae: [r.min ?? (r.kind === "textLength" ? 0 : -9.99e307), r.max ?? 9.99e307],
+          // One-sided rules use >= or <=; a rule with no bound only asks for a number.
+          ...(r.min !== undefined && r.max !== undefined
+            ? { operator: "between", formulae: [r.min, r.max] }
+            : r.max !== undefined
+              ? { operator: "lessThanOrEqual", formulae: [r.max] }
+              : { operator: "greaterThanOrEqual", formulae: [r.min ?? (r.kind === "textLength" ? 0 : -1e15)] }),
         };
       else if (r.kind === "custom") dv = { ...base, type: "custom", formulae: [r.formula.replace(/^=/, "")] };
       if (dv) for (const a of cellsOf(range)) ws.getCell(a).dataValidation = dv;
@@ -89,7 +95,7 @@ export function toXlsx(model: WorkbookModel, options: ExportOptions = {}): Excel
       });
     }
   }
-  for (const [name, ref] of model.names) book.definedNames.add(ref, name);
+  for (const [name, ref] of model.names) book.definedNames.add(ref.replace(/^=/, ""), name);
   return book;
 }
 

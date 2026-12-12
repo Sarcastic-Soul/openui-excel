@@ -77,3 +77,12 @@ export function sheetRef(sheet: string, address: string): string {
     .join(":");
   return `'${sheet.replace(/'/g, "''")}'!${abs}`;
 }
+
+/** A reference the way Excel returns it: =Sheet!$A$1, quotes only when the sheet name needs them. */
+export function excelRef(ref: string): string {
+  const m = /^=?(?:'((?:[^']|'')+)'|([^'!]+))!(.+)$/.exec(ref);
+  if (!m) return ref.startsWith("=") ? ref : `=${ref}`;
+  const sheet = (m[1] ?? m[2]).replace(/''/g, "'");
+  const plain = /^[A-Za-z_][A-Za-z0-9_.]*$/.test(sheet) && !/^[A-Za-z]{1,3}\d+$/.test(sheet) && !/^[rRcC]\d*$/.test(sheet);
+  return `=${plain ? sheet : `'${sheet.replace(/'/g, "''")}'`}!${m[3]}`;
+}

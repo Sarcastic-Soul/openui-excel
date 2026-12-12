@@ -110,7 +110,14 @@ export class GridView {
     });
   }
 
+  private followed: string | null = null;
+
   private get sheet(): SheetContent | undefined {
+    // Follow the workbook's active sheet when it changes (the add-in activates its UI sheet).
+    if (this.wb.activeSheet !== this.followed) {
+      this.followed = this.wb.activeSheet;
+      this.sheetName = this.wb.activeSheet ?? "";
+    }
     if (!this.sheetName || !this.wb.sheets.has(this.sheetName)) this.sheetName = this.wb.activeSheet ?? "";
     return this.wb.sheets.get(this.sheetName);
   }
@@ -338,8 +345,10 @@ export class GridView {
       this.formula.textContent = "";
       return;
     }
-    const ref = `'${sel.sheet}'!$${sel.address.replace(/(\d+)/, "$$$1")}`;
-    const named = [...this.wb.names].find(([, r]) => r === ref)?.[0];
+    const named = [...this.wb.names.keys()].find((n) => {
+      const at = this.wb.resolveName(n);
+      return at?.sheet === sel.sheet && at.address === sel.address;
+    });
     this.nameBox.textContent = named ?? sel.address;
     const spec = sheet.cells.get(sel.address);
     this.formula.textContent = spec?.formula ?? displayValue(spec?.value ?? null);
@@ -396,7 +405,8 @@ export class GridView {
       const col = Math.max(0, move[0] > 0 ? m.col2 + 1 : c.col + move[0]);
       const row = Math.max(0, move[1] > 0 ? m.row2 + 1 : c.row + move[1]);
       const n = this.mergeOf(sheet, col, row);
-      this.wb.click(cellAddress(n.col, n.row), this.sheetName);
+      // Keyboard moves select; they never press a button cell.
+      this.wb.move(cellAddress(n.col, n.row), this.sheetName);
       this.draw();
     } else if (e.key === "Enter" || e.key === "F2") {
       e.preventDefault();

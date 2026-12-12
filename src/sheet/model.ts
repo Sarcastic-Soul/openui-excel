@@ -5,6 +5,7 @@
  * the previous sheet into the next one, so a chunk that changes one cell writes one cell, and a
  * table or chart that keeps its name is updated in place.
  */
+import { cellsOf, parseRange } from "./address";
 import type { CellSpec, ChartSpec, SheetOp, TableSpec, ValidationSpec } from "./types";
 
 export interface SheetContent {
@@ -66,12 +67,19 @@ function setDiff<T>(before: Set<T> | undefined, after: Set<T>) {
 }
 
 /**
- * The ops that turn `prev` into `next`. With `prev` null the sheets are reset first.
+ * The ops that turn `prev` into `next`. With `prev` null the sheets are reset first and the first
+ * sheet (the UI) is activated; no other sheet is ever activated.
  *
  * Order matters to Excel: objects that may sit on old cells (names, charts, tables, validation,
  * checkboxes, merges) go first, then layout and cells, then the objects that need the new cells
  * (merges, tables need their header values, charts their data, names their target).
  */
+/** Whether Table.resize can turn one table range into the other (same top-left and width). */
+function resizable(from: string, to: string): boolean {
+  const [a, b] = [parseRange(from), parseRange(to)];
+  return a.col === b.col && a.row === b.row && a.col2 === b.col2;
+}
+
 export function diffModels(prev: WorkbookModel | null, next: WorkbookModel): SheetOp[] {
   const removals: SheetOp[] = [];
   const writes: SheetOp[] = [];
@@ -86,6 +94,7 @@ export function diffModels(prev: WorkbookModel | null, next: WorkbookModel): She
     for (const name of before.tables.keys()) removals.push({ op: "table", sheet, name, spec: null });
   }
 
+  let first = true;
   for (const [sheet, after] of next.sheets) {
     const before = prev?.sheets.get(sheet);
     if (!before || before.gridlines !== after.gridlines || before.tabColor !== after.tabColor) {
@@ -95,13 +104,26 @@ export function diffModels(prev: WorkbookModel | null, next: WorkbookModel): She
         reset: !prev,
         gridlines: after.gridlines,
         ...(after.tabColor ? { tabColor: after.tabColor } : {}),
+        ...(!prev && first ? { activate: true } : {}),
       });
     }
+    first = false;
 
     const charts = mapDiff(before?.charts, after.charts);
     for (const name of charts.removed) removals.push({ op: "chart", sheet, name, spec: null });
     const tables = mapDiff(before?.tables, after.tables);
-    for (const name of tables.removed) removals.push({ op: "table", sheet, name, spec: null });
+    // A table that goes away, or changes in a way Table.resize cannot do (new top-left or
+    // width), is converted to a range and its formats cleared; all its old cells are rewritten.
+    const rewrite = new Set<string>();
+    const dropTable = (name: string) => {
+      removals.push({ op: "table", sheet, name, spec: null });
+      for (const a of cellsOf(before!.tables.get(name)!.range)) rewrite.add(a);
+    };
+    for (const name of tables.removed) dropTable(name);
+    for (const [name, spec] of tables.changed) {
+      const old = before?.tables.get(name);
+      if (old && !resizable(old.range, spec.range)) dropTable(name);
+    }
     const validations = mapDiff(before?.validations, after.validations);
     for (const range of validations.removed) removals.push({ op: "validation", sheet, range, spec: null });
     const checkboxes = setDiff(before?.checkboxes, after.checkboxes);
@@ -121,6 +143,8 @@ export function diffModels(prev: WorkbookModel | null, next: WorkbookModel): She
       ...cells.removed.map((a): [string, null] => [a, null]),
       ...cells.changed,
     ];
+    const listed = new Set(cellOps.map(([a]) => a));
+    for (const a of rewrite) if (!listed.has(a)) cellOps.push([a, after.cells.get(a) ?? null]);
     if (cellOps.length) writes.push({ op: "cells", sheet, cells: cellOps });
 
     for (const range of merges.added) objects.push({ op: "merge", sheet, range });

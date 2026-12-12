@@ -27,6 +27,8 @@ import {
   type ToolProviderInput,
 } from "@openuidev/lang-core/runtime";
 import { cellValue } from "../components/util";
+import { excelCoerces } from "../sheet/coercion";
+import { markUnknown, withPlaceholder } from "./placeholders";
 import { toExcelFormula, type StateCell } from "../formulas/translate";
 import { excelLibrary } from "../library";
 import { diffModels, type WorkbookModel } from "../sheet/model";
@@ -54,6 +56,14 @@ export interface SheetRendererOptions {
   statePanel?: boolean;
   sheetName?: string;
   dataSheetName?: string;
+  /**
+   * Draw unknown components as [Name] and keep their children (default: on for the built-in
+   * library, off for a custom one). Off, the runtime
+   * sees the text as written and drops them, as the spec's reference renderer does.
+   */
+  placeholders?: boolean;
+  /** Clicks on the same button within this many ms count once (default 250; tests use 0). */
+  clickDebounceMs?: number;
 }
 
 export const DEFAULT_SHEET = "OpenUI";
@@ -80,6 +90,11 @@ export class SheetRenderer {
   private dirty = false;
   private flushing: Promise<void> | null = null;
   private renderQueued = false;
+  private readonly known: Set<string>;
+  private readonly placeholders: boolean;
+  private runtimeErrors: OpenUIError[] = [];
+  private unknownErrors: OpenUIError[] = [];
+  private unknownKey = "[]";
   private errorOwners = new Map<string, object>();
   private erroredKeys = new Set<string>();
   private formErrors = new Map<string, FieldErrors>();
@@ -88,7 +103,11 @@ export class SheetRenderer {
 
   constructor(private readonly options: SheetRendererOptions) {
     this.port = options.port;
-    this.library = options.library ?? excelLibrary;
+    const library = options.library ?? excelLibrary;
+    this.known = new Set(Object.keys(library.components));
+    // Unknown components become [Name] placeholders instead of vanishing (see placeholders.ts).
+    this.placeholders = options.placeholders ?? !options.library;
+    this.library = this.placeholders ? withPlaceholder(library) : library;
     this.sheetName = options.sheetName ?? DEFAULT_SHEET;
     this.dataSheetName = options.dataSheetName ?? DEFAULT_DATA_SHEET;
     this.runtime = createRendererRuntime({
@@ -97,14 +116,19 @@ export class SheetRenderer {
       toolProvider: () => this.options.toolProvider,
       callbacks: () => ({
         onAction: (event) => this.options.onAction?.(event),
-        onError: (errors) => this.options.onError?.(errors),
+        onError: (errors) => {
+          this.runtimeErrors = errors;
+          this.options.onError?.([...errors, ...this.unknownErrors]);
+        },
         onStateUpdate: (state) => this.options.onStateUpdate?.(state),
       }),
     });
     this.unsubscribe.push(
       this.runtime.subscribe(() => this.queueRender()),
       this.port.onEdit((edits) => this.handleEdits(edits)),
-      this.port.onSelect((selection) => this.handleSelect(selection)),
+      this.port.onClick
+        ? this.port.onClick((at) => this.handleClick(at, false))
+        : this.port.onSelect((at) => this.handleClick(at, true)),
     );
   }
 
@@ -136,6 +160,11 @@ export class SheetRenderer {
     return this.out?.tree ?? null;
   }
 
+  /** lang-core's parse result of the last render (meta: errors, unresolved, orphans, incomplete). */
+  get parseResult() {
+    return this.runtime.getParseResult();
+  }
+
   /** The input cell and button cell maps of the last render (tests and the task pane read them). */
   get cells(): { controls: ReadonlyMap<string, Control>; clickables: ReadonlyMap<string, Clickable> } {
     return { controls: this.controls, clickables: this.clickables };
@@ -153,15 +182,38 @@ export class SheetRenderer {
 
   private render(): void {
     const rt = this.runtime;
-    rt.render(this.response, this.streaming);
+    const text = this.response === null || !this.placeholders ? this.response : markUnknown(this.response, this.known);
+    rt.render(text, this.streaming);
     if (!this.mounted) {
       this.mounted = true;
       rt.mount();
     } else {
       rt.commit();
     }
-    this.out = rt.render(this.response, this.streaming);
+    this.out = rt.render(text, this.streaming);
+    this.reportUnknown(text);
     this.requestFlush();
+  }
+
+  /** The runtime sees placeholders, so report the unknown components as lang-core would. */
+  private reportUnknown(text: string | null): void {
+    const names = new Set<string>();
+    if (!this.streaming && text !== this.response && text !== null) {
+      for (const m of text.matchAll(/UnknownComponent\("([A-Za-z0-9_]+)"/g)) names.add(m[1]);
+    }
+    const errors = [...names].map(
+      (component): OpenUIError => ({
+        source: "parser",
+        code: "unknown-component",
+        component,
+        message: `Unknown component "${component}", drawn as [${component}]`,
+      }),
+    );
+    const key = JSON.stringify(errors);
+    if (key === this.unknownKey) return;
+    this.unknownKey = key;
+    this.unknownErrors = errors;
+    this.options.onError?.([...this.runtimeErrors, ...errors]);
   }
 
   private queueRender(): void {
@@ -236,6 +288,15 @@ export class SheetRenderer {
 
     const root = tree.root;
     if (root) new PaintScope(pass, "root", undefined).paint(root, { col: 1, row: 1, width: theme.contentCols });
+    if (!this.streaming && this.response?.trim() && !canvas.model.sheets.get(this.sheetName)?.cells.size) {
+      // Nothing valid was left to draw: say why on the sheet instead of leaving it blank.
+      const errors = [...this.runtimeErrors, ...this.unknownErrors];
+      const why = root ? "every part of the answer was invalid." : "the answer has no valid root.";
+      canvas.span({ col: 1, row: 1, width: theme.contentCols }, `Nothing to draw: ${why}`, { bold: true, color: "#9C0006" });
+      errors.slice(0, 8).forEach((e, i) =>
+        canvas.span({ col: 1, row: 2 + i, width: theme.contentCols }, `${e.statementId ? `${e.statementId}: ` : ""}${e.message}`, { color: theme.muted, size: 10, wrap: false }),
+      );
+    }
 
     // Fields that were not drawn this time stop counting for their form's validation.
     for (const entry of this.memory.validators.values()) {
@@ -296,13 +357,20 @@ export class SheetRenderer {
     this.requestFlush();
   }
 
-  private handleSelect(selection: CellSelection): void {
-    if (selection.sheet !== this.sheetName) return;
-    const clickable = this.clickables.get(selection.address);
+  private lastClick = { address: "", at: 0 };
+
+  private handleClick(at: CellSelection, bySelection: boolean): void {
+    if (at.sheet !== this.sheetName) return;
+    const clickable = this.clickables.get(at.address);
     if (!clickable) return;
+    // A double click or a repeated event is one press.
+    const now = Date.now();
+    if (this.lastClick.address === at.address && now - this.lastClick.at < (this.options.clickDebounceMs ?? 250)) return;
+    this.lastClick = { address: at.address, at: now };
     clickable.run();
-    // Move the selection off the button so that clicking it again is a new selection.
-    void this.port.select(this.sheetName, "A1");
+    // Without click events, a second press must be a new selection: move it to the margin cell
+    // on the same row (column A), which keeps the view where it is.
+    if (bySelection) void this.port.select(this.sheetName, `A${at.address.replace(/^[A-Z]+/, "")}`);
   }
 }
 
@@ -349,7 +417,11 @@ function normalize(model: WorkbookModel): void {
         for (const k of Object.keys(format) as (keyof typeof format)[]) if (format[k] === undefined) delete format[k];
       }
       const clean = { ...spec, format };
-      if (!format || !Object.keys(format).length) delete clean.format;
+      // Text Excel would turn into a number, date or boolean keeps the text format.
+      if (typeof spec.value === "string" && !spec.formula && !format?.numberFormat && excelCoerces(spec.value)) {
+        clean.format = { ...format, numberFormat: "@" };
+      }
+      if (!clean.format || !Object.keys(clean.format).length) delete clean.format;
       for (const k of Object.keys(clean) as (keyof typeof clean)[]) if (clean[k] === undefined) delete clean[k];
       sheet.cells.set(address, clean);
     }

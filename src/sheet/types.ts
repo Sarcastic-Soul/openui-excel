@@ -146,8 +146,13 @@ export interface WorkbookPort {
   apply(ops: SheetOp[]): Promise<void>;
   /** The user changed cells (typed, picked from a dropdown, toggled a checkbox, pasted). */
   onEdit(listener: (edits: CellEdit[]) => void): () => void;
-  /** The user selected a cell (how a "button" cell is clicked). */
+  /** The selection moved (mouse or keyboard). Button cells use it only when `onClick` is missing. */
   onSelect(listener: (selection: CellSelection) => void): () => void;
+  /**
+   * A single mouse click on a cell (worksheet.onSingleClicked, ExcelApi 1.10). When present,
+   * button cells run only on clicks, so arrow keys, Tab and Enter never press a button.
+   */
+  onClick?(listener: (selection: CellSelection) => void): () => void;
   /** Select a cell, so the next click on the previous one is a new selection. */
   select(sheet: string, address: string): Promise<void>;
 }

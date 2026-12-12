@@ -22,6 +22,7 @@ export async function mount(program: string, options: Partial<SheetRendererOptio
   let errors: OpenUIError[] = [];
   const renderer = new SheetRenderer({
     port: workbook,
+    clickDebounceMs: 0,
     toolProvider: createDemoTools(1),
     onAction: (e) => events.push(e),
     onError: (e) => (errors = e),

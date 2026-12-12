@@ -274,7 +274,13 @@ export const EntityList: SheetPainter = (node, box, scope) => {
   const line = (r: EntityRow, format: CellFormat) => {
     scope.canvas.span({ col: box.col, row, width: leftWidth }, str(r.left), { ...format, wrap: false });
     const value = r.rightVariant === "number" ? cellValue(r.right) : str(r.right);
-    scope.canvas.span({ col: box.col + leftWidth, row, width: rightWidth }, value, { ...format, hAlign: "Right", wrap: false });
+    const numberFormat = typeof value === "number" ? numberFormatFor([value]) : undefined;
+    scope.canvas.span({ col: box.col + leftWidth, row, width: rightWidth }, value, {
+      ...format,
+      hAlign: "Right",
+      wrap: false,
+      ...(numberFormat ? { numberFormat } : {}),
+    });
     row++;
   };
   const size = small ? 10 : 11;

@@ -4,7 +4,7 @@ import type { Box } from "../render/canvas";
 import type { PaintScope, SheetPainter } from "../render/scope";
 import { theme, toneOf, tones } from "../render/theme";
 import type { CellFormat } from "../sheet/types";
-import { asArray, isAllBold, plainText, str } from "./util";
+import { asArray, firstLink, isAllBold, plainText, str } from "./util";
 
 const TEXT_SIZES: Record<string, CellFormat> = {
   small: { size: 9, color: theme.muted },
@@ -18,7 +18,9 @@ const TEXT_SIZES: Record<string, CellFormat> = {
 export function textLine(scope: PaintScope, node: ElementNode, prop: string, box: Box, format: CellFormat): number {
   const raw = str(node.props[prop]);
   const bold = isAllBold(raw);
-  scope.liveFormula(node, prop, scope.canvas.span(box, plainText(raw), { ...format, ...(bold ? { bold: true } : {}) }));
+  const link = firstLink(raw);
+  const address = scope.canvas.span(box, plainText(raw), { ...format, ...(bold ? { bold: true } : {}) }, link ? { link } : {});
+  if (!link) scope.liveFormula(node, prop, address);
   return 1;
 }
 
@@ -90,10 +92,15 @@ export const MarkDownRenderer: SheetPainter = (node, box, scope) => {
   let row = box.row;
   let inCode = false;
   let paragraph: string[] = [];
+  /** A markdown line as one cell; a link in it makes the cell a hyperlink. */
+  const md = (at: Box, text: string, format: CellFormat, prefix = "") => {
+    const link = firstLink(text);
+    scope.canvas.span(at, prefix + plainText(text), format, link ? { link } : {});
+  };
   const flush = () => {
     if (!paragraph.length) return;
     const text = paragraph.join(" ");
-    scope.canvas.span({ ...box, row }, plainText(text), isAllBold(text) ? { bold: true } : {});
+    md({ ...box, row }, text, isAllBold(text) ? { bold: true } : {});
     row++;
     paragraph = [];
   };
@@ -115,7 +122,7 @@ export const MarkDownRenderer: SheetPainter = (node, box, scope) => {
     if (heading) {
       flush();
       const level = heading[1].length;
-      scope.canvas.span({ ...box, row }, plainText(heading[2]), { bold: true, size: level === 1 ? 16 : level === 2 ? 14 : 12 });
+      md({ ...box, row }, heading[2], { bold: true, size: level === 1 ? 16 : level === 2 ? 14 : 12 });
       row++;
     } else if (/^\s*\|.*\|\s*$/.test(line)) {
       flush();
@@ -123,15 +130,16 @@ export const MarkDownRenderer: SheetPainter = (node, box, scope) => {
       while (i < lines.length && /^\s*\|.*\|\s*$/.test(lines[i])) tableLines.push(lines[i++]);
       i--;
       row += pipeTable(scope, { ...box, row }, tableLines);
+      // A blank row under the table, so it does not touch what follows (or the card's edge).
+      row++;
     } else if (bullet || ordered) {
       flush();
       const depth = Math.floor(((bullet ?? ordered)![1].length || 0) / 2);
-      const text = bullet ? `•  ${plainText(bullet[2])}` : `${ordered![2]}  ${plainText(ordered![3])}`;
-      scope.canvas.span({ ...box, row }, text, { indent: 1 + depth });
+      md({ ...box, row }, bullet ? bullet[2] : ordered![3], { indent: 1 + depth }, bullet ? "•  " : `${ordered![2]}  `);
       row++;
     } else if (/^\s*>/.test(line)) {
       flush();
-      scope.canvas.span({ ...box, row }, plainText(line.replace(/^\s*>\s?/, "")), { italic: true, color: theme.muted, indent: 1 });
+      md({ ...box, row }, line.replace(/^\s*>\s?/, ""), { italic: true, color: theme.muted, indent: 1 });
       scope.canvas.addBorder(box.col, row, "left", { color: theme.border, weight: "Thick" });
       row++;
     } else if (/^\s*([-*_])\s*\1\s*\1[\s\-*_]*$/.test(line)) {

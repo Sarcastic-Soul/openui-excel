@@ -11,8 +11,8 @@ Office.onReady(async (info) => {
     pane.textContent = "Open this add-in in Excel.";
     return;
   }
-  if (!Office.context.requirements.isSetSupported("ExcelApi", "1.8")) {
-    pane.textContent = "This add-in needs Excel JavaScript API 1.8 or newer (Excel on the web, Microsoft 365, Excel 2019+).";
+  if (!Office.context.requirements.isSetSupported("ExcelApi", "1.9")) {
+    pane.textContent = "This add-in needs Excel JavaScript API 1.9 or newer (Excel on the web, Microsoft 365, Excel 2021).";
     return;
   }
   const workbook = new OfficeWorkbook();

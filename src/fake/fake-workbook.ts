@@ -7,9 +7,20 @@
  * error. User actions (`edit`, `click`, `toggle`) run data validation like Excel's Stop alert and
  * fire the same events Excel does. Our own writes fire no events, as with
  * `context.runtime.enableEvents = false` in the real port.
+ *
+ * It also copies Excel behaviors that bit the real port:
+ * - a new workbook has "Sheet1" active; adding or resetting a sheet does not activate it;
+ * - text such as "007", "1/2", "12%" or "2024-01-05" written to a General cell is coerced to a
+ *   number, date or boolean (format "@" keeps it as text);
+ * - names come back unquoted when the sheet name allows it (=OpenUI!$C$5);
+ * - removing a table (convertToRange, then clearing its formats) keeps the values but drops
+ *   every format in its range;
+ * - a mouse click fires a click event every time; moving the selection with the keyboard
+ *   fires only a selection change.
  */
-import { cellAddress, inRange, parseCell, parseRange, type RangeRef } from "../sheet/address";
+import { cellAddress, excelRef, inRange, parseCell, parseRange, type RangeRef } from "../sheet/address";
 import { emptySheet, type SheetContent, type WorkbookModel } from "../sheet/model";
+import { coerceLikeExcel, excelCoerces } from "../sheet/coercion";
 import type {
   CellEdit,
   CellSelection,
@@ -26,14 +37,15 @@ const CELL_LIKE = /^[A-Za-z]{1,3}\d+$|^[rRcC]\d*$/;
 export class FakeWorkbookError extends Error {}
 
 export class FakeWorkbook implements WorkbookPort {
-  readonly sheets = new Map<string, SheetContent>();
+  readonly sheets = new Map<string, SheetContent>([["Sheet1", emptySheet()]]);
   readonly names = new Map<string, string>();
-  activeSheet: string | null = null;
+  activeSheet: string | null = "Sheet1";
   selection: CellSelection | null = null;
   /** Every batch applied, in order (tests read the batch count and sizes). */
   readonly batches: SheetOp[][] = [];
   private editListeners = new Set<(edits: CellEdit[]) => void>();
   private selectListeners = new Set<(selection: CellSelection) => void>();
+  private clickListeners = new Set<(selection: CellSelection) => void>();
   private changeListeners = new Set<() => void>();
   /** Optional delay per batch, to mimic Excel's round trip in previews. */
   latencyMs = 0;
@@ -58,6 +70,12 @@ export class FakeWorkbook implements WorkbookPort {
   onSelect(listener: (selection: CellSelection) => void) {
     this.selectListeners.add(listener);
     return () => void this.selectListeners.delete(listener);
+  }
+
+  /** Single mouse clicks on a cell (worksheet.onSingleClicked in Excel). */
+  onClick(listener: (selection: CellSelection) => void) {
+    this.clickListeners.add(listener);
+    return () => void this.clickListeners.delete(listener);
   }
 
   /** Any change to the workbook (for previews). */
@@ -96,8 +114,15 @@ export class FakeWorkbook implements WorkbookPort {
     this.edit(address, !(sheet.cells.get(address)?.value === true), sheetName);
   }
 
-  /** Select a cell with the mouse. */
+  /** Click a cell with the mouse: a click event every time, a selection event when it moves. */
   click(address: string, sheetName = this.activeSheet ?? ""): void {
+    const anchor = this.anchorOf(this.sheet(sheetName), address);
+    this.move(anchor, sheetName);
+    for (const l of this.clickListeners) l({ sheet: sheetName, address: anchor });
+  }
+
+  /** Move the selection with the keyboard (arrows, Tab, Enter): no click event. */
+  move(address: string, sheetName = this.activeSheet ?? ""): void {
     const anchor = this.anchorOf(this.sheet(sheetName), address);
     if (this.selection?.sheet === sheetName && this.selection.address === anchor) return;
     this.selection = { sheet: sheetName, address: anchor };
@@ -135,9 +160,9 @@ export class FakeWorkbook implements WorkbookPort {
   resolveName(name: string): { sheet: string; address: string } | null {
     const ref = this.names.get(name);
     if (!ref) return null;
-    const m = /^'((?:[^']|'')+)'!(.+)$/.exec(ref);
+    const m = /^=?(?:'((?:[^']|'')+)'|([^'!]+))!(.+)$/.exec(ref);
     if (!m) return null;
-    return { sheet: m[1].replace(/''/g, "'"), address: m[2].replace(/\$/g, "") };
+    return { sheet: (m[1] ?? m[2]).replace(/''/g, "'"), address: m[3].replace(/\$/g, "") };
   }
 
   hasCheckbox(sheet: SheetContent, address: string): boolean {
@@ -176,18 +201,19 @@ export class FakeWorkbook implements WorkbookPort {
       if (!NAME_RE.test(op.name) || CELL_LIKE.test(op.name) || op.name.length > 255) {
         throw new FakeWorkbookError(`invalid name ${op.name}`);
       }
-      this.names.set(op.name, op.ref);
+      // Excel stores the reference as a formula and drops quotes it does not need.
+      this.names.set(op.name, excelRef(op.ref));
       return;
     }
     if (op.op === "sheet") {
       if (op.reset || !this.sheets.has(op.sheet)) {
-        for (const [name, ref] of this.names) if (ref.startsWith(`'${op.sheet}'!`)) this.names.delete(name);
+        for (const name of [...this.names.keys()]) if (this.resolveName(name)?.sheet === op.sheet) this.names.delete(name);
         this.sheets.set(op.sheet, emptySheet());
       }
       const s = this.sheet(op.sheet);
       s.gridlines = op.gridlines;
       s.tabColor = op.tabColor;
-      if (op.activate || !this.activeSheet) this.activeSheet = op.sheet;
+      if (op.activate) this.activeSheet = op.sheet;
       return;
     }
     const s = this.sheet(op.sheet);
@@ -235,8 +261,21 @@ export class FakeWorkbook implements WorkbookPort {
         return;
       case "table": {
         if (op.spec === null) {
-          if (!s.tables.delete(op.name)) throw new FakeWorkbookError(`no table ${op.name}`);
+          const old = s.tables.get(op.name);
+          if (!old || !s.tables.delete(op.name)) throw new FakeWorkbookError(`no table ${op.name}`);
+          // convertToRange + clear formats: values stay, formats go.
+          for (const a of cellsOfRange(old.range)) {
+            const c = s.cells.get(a);
+            if (c?.format) s.cells.set(a, { ...c, format: undefined });
+          }
           return;
+        }
+        const existing = s.tables.get(op.name);
+        if (existing && existing.range !== op.spec.range) {
+          const [a, b] = [parseRange(existing.range), parseRange(op.spec.range)];
+          if (a.col !== b.col || a.row !== b.row || a.col2 !== b.col2) {
+            throw new FakeWorkbookError(`table ${op.name} can only grow or shrink in rows (${existing.range} -> ${op.spec.range})`);
+          }
         }
         if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(op.name)) throw new FakeWorkbookError(`invalid table name ${op.name}`);
         const r = parseRange(op.spec.range);
@@ -278,8 +317,17 @@ export class FakeWorkbook implements WorkbookPort {
       }
     }
     if (spec === null) s.cells.delete(address);
-    else s.cells.set(address, spec);
+    else if (typeof spec.value === "string" && !spec.formula && spec.format?.numberFormat !== "@" && excelCoerces(spec.value)) {
+      s.cells.set(address, { ...spec, value: coerceLikeExcel(spec.value) });
+    } else s.cells.set(address, spec);
   }
+}
+
+function cellsOfRange(range: string): string[] {
+  const r = parseRange(range);
+  const out: string[] = [];
+  for (let row = r.row; row <= r.row2; row++) for (let col = r.col; col <= r.col2; col++) out.push(cellAddress(col, row));
+  return out;
 }
 
 function overlaps(a: RangeRef, b: RangeRef): boolean {

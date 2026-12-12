@@ -40,6 +40,7 @@ export async function runInteractions(program: string, { interactions: steps, ex
   const workbook = new FakeWorkbook();
   const renderer = new SheetRenderer({
     port: workbook,
+    clickDebounceMs: 0,
     library,
     toolProvider: tools,
     onAction: (e: ActionEvent) => events.push(e as unknown as Dict),

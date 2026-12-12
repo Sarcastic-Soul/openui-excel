@@ -33,6 +33,12 @@ export function plainText(markdown: string): string {
     .replace(/`([^`]+)`/g, "$1");
 }
 
+/** The first markdown link's URL, when it is http(s) or mailto (the cell becomes a hyperlink). */
+export function firstLink(markdown: string): string | undefined {
+  const m = /(?<!!)\[[^\]]+\]\(([^)\s]+)\)/.exec(markdown);
+  return m && /^(https?:|mailto:)/i.test(m[1]) ? m[1] : undefined;
+}
+
 /** Whole text wrapped in **...**: draw it bold. */
 export const isAllBold = (text: string) => /^\s*(\*\*|__)[^*_]+\1\s*$/.test(text);
 

@@ -1,15 +1,18 @@
 /**
  * The WorkbookPort over Office.js (Excel JavaScript API).
  *
- * One `apply(ops)` is one `Excel.run` with one main `context.sync()` (plus one sync up front to
- * read which sheets, tables, charts and names exist, and one for chart series options). Our own
- * writes run with `context.runtime.enableEvents = false`, so only the user's edits come back.
+ * One `apply(ops)` is one `Excel.run`. Inside it the writes are synced in slices of about
+ * CELLS_PER_SYNC cells, because Excel on the web refuses requests over 5 MB; columns of cells
+ * with the same format are written as one range (one 2D values array, one set of format calls).
+ * Our own writes run with `context.runtime.enableEvents = false`, so only the user's edits come
+ * back, and big batches suspend screen updating.
  *
- * Requirement sets: ExcelApi 1.8 for everything except collection-level events (1.9, checked),
- * Table.resize (1.13, falls back to delete + add) and cell checkboxes (1.18, falls back to a
- * TRUE/FALSE dropdown). Excel on the web supports all of them.
+ * Requirement sets: ExcelApi 1.9 at least (collection events, indentLevel, screen updating).
+ * Used when present: 1.10 (single-click events for button cells), 1.13 (Table.resize), 1.16
+ * (the IMAGE function era; older builds get a link instead), 1.18 (cell checkboxes; older builds
+ * get a TRUE/FALSE dropdown).
  */
-import { parseRange } from "../sheet/address";
+import { cellAddress, excelRef, parseCell, parseRange } from "../sheet/address";
 import type {
   CellEdit,
   CellFormat,
@@ -25,36 +28,82 @@ import type {
 const PX_TO_PT = 0.75;
 const DEFAULT_COL_PT = 48;
 const DEFAULT_ROW_PT = 15;
-const UNBOUNDED = 9.99e307;
+/** Cells written per context.sync(): about 30 property sets each keeps a request near 1 MB. */
+export const CELLS_PER_SYNC = 400;
+/** Batches with more cells than this suspend screen updating. */
+const BIG_BATCH = 200;
 
 const supports = (version: string) => Office.context.requirements.isSetSupported("ExcelApi", version);
 
-/** 'Sheet name'!$A$1:$B$2 -> { sheet, address } */
+/** 'Sheet name'!$A$1:$B$2 or Sheet!$A$1 -> { sheet, address } */
 function splitRef(ref: string): { sheet: string; address: string } {
-  const m = /^=?'((?:[^']|'')+)'!(.+)$/.exec(ref);
+  const m = /^=?(?:'((?:[^']|'')+)'|([^'!]+))!(.+)$/.exec(ref);
   if (!m) throw new Error(`not a sheet reference: ${ref}`);
-  return { sheet: m[1].replace(/''/g, "'"), address: m[2].replace(/\$/g, "") };
+  return { sheet: (m[1] ?? m[2]).replace(/''/g, "'"), address: m[3].replace(/\$/g, "") };
+}
+
+type CellWrite = [string, CellSpec | null];
+
+/**
+ * Group cell writes into vertical runs: same column, consecutive rows, same format, plain values
+ * (no formula, link or IMAGE). Each run is one range write. Everything else is one cell.
+ */
+export function groupRuns(cells: CellWrite[]): { address: string; rows: number; specs: (CellSpec | null)[] }[] {
+  const key = (spec: CellSpec | null) => (spec === null ? "clear" : spec.formula || spec.link ? null : JSON.stringify(spec.format ?? {}));
+  const sorted = [...cells].sort((a, b) => {
+    const [x, y] = [parseCell(a[0]), parseCell(b[0])];
+    return x.col - y.col || x.row - y.row;
+  });
+  const runs: { address: string; rows: number; specs: (CellSpec | null)[]; key: string | null; col: number; row: number }[] = [];
+  for (const [address, spec] of sorted) {
+    const c = parseCell(address);
+    const k = key(spec);
+    const last = runs.at(-1);
+    if (last && k !== null && last.key === k && last.col === c.col && last.row + last.rows === c.row) {
+      last.rows++;
+      last.specs.push(spec);
+    } else {
+      runs.push({ address, rows: 1, specs: [spec], key: k, col: c.col, row: c.row });
+    }
+  }
+  return runs.map(({ address, rows, specs }) => ({ address, rows, specs }));
 }
 
 export class OfficeWorkbook implements WorkbookPort {
   private queue: Promise<void> = Promise.resolve();
   private editListeners = new Set<(edits: CellEdit[]) => void>();
   private selectListeners = new Set<(selection: CellSelection) => void>();
+  private clickListeners = new Set<(selection: CellSelection) => void>();
   private sheetNames = new Map<string, string>();
   private readonly checkboxes = supports("1.18");
   private readonly tableResize = supports("1.13");
+  private readonly imageFunction = supports("1.16");
+  private defaultFont = "Calibri";
   /** Errors from the last batch, for the task pane. */
   lastErrors: string[] = [];
 
-  /** Listen for the user's edits and selections on every sheet. */
+  /** Present only where Excel sends single-click events (ExcelApi 1.10). */
+  readonly onClick?: (listener: (selection: CellSelection) => void) => () => void;
+
+  constructor() {
+    if (supports("1.10")) {
+      this.onClick = (listener) => {
+        this.clickListeners.add(listener);
+        return () => void this.clickListeners.delete(listener);
+      };
+    }
+  }
+
+  /** Listen for the user's edits, selections and clicks on every sheet. */
   async start(): Promise<void> {
     await Excel.run(async (context) => {
       const sheets = context.workbook.worksheets;
-      if (supports("1.9")) {
-        sheets.onChanged.add((e) => this.changed(e));
-        sheets.onSelectionChanged.add((e) => this.selected(e));
-      }
+      sheets.onChanged.add((e) => this.changed(e));
+      sheets.onSelectionChanged.add((e) => this.selected(e));
+      if (this.onClick) sheets.onSingleClicked.add((e) => this.clicked(e));
+      const normal = context.workbook.styles.getItem("Normal").load("font/name");
       await context.sync();
+      this.defaultFont = normal.font.name || this.defaultFont;
     });
   }
 
@@ -84,7 +133,7 @@ export class OfficeWorkbook implements WorkbookPort {
       try {
         await this.run(ops);
       } catch (error) {
-        // One bad op fails the whole sync. Apply the batch again op by op and skip what fails.
+        // One bad op fails its sync. Apply the batch again op by op and skip what fails.
         for (const op of ops) {
           try {
             await this.run([op]);
@@ -121,8 +170,7 @@ export class OfficeWorkbook implements WorkbookPort {
       const edits: CellEdit[] = [];
       range.values.forEach((row, i) =>
         row.forEach((value, j) => {
-          const r = { col: range.columnIndex + j, row: range.rowIndex + i };
-          edits.push({ sheet, address: `${colLetters(r.col)}${r.row + 1}`, value: value as CellValue });
+          edits.push({ sheet, address: cellAddress(range.columnIndex + j, range.rowIndex + i), value: value as CellValue });
         }),
       );
       for (const l of this.editListeners) l(edits);
@@ -132,8 +180,14 @@ export class OfficeWorkbook implements WorkbookPort {
   private async selected(e: Excel.WorksheetSelectionChangedEventArgs): Promise<void> {
     await Excel.run(async (context) => {
       const sheet = await this.sheetName(context, e.worksheetId);
-      const address = e.address.split(":")[0];
-      for (const l of this.selectListeners) l({ sheet, address });
+      for (const l of this.selectListeners) l({ sheet, address: e.address.split(":")[0] });
+    }).catch(() => {});
+  }
+
+  private async clicked(e: Excel.WorksheetSingleClickedEventArgs): Promise<void> {
+    await Excel.run(async (context) => {
+      const sheet = await this.sheetName(context, e.worksheetId);
+      for (const l of this.clickListeners) l({ sheet, address: e.address.split(":")[0] });
     }).catch(() => {});
   }
 
@@ -143,6 +197,9 @@ export class OfficeWorkbook implements WorkbookPort {
     await Excel.run(async (context) => {
       context.runtime.enableEvents = false;
       const book = context.workbook;
+      const cellCount = ops.reduce((n, o) => n + (o.op === "cells" ? o.cells.length : 0), 0);
+      if (cellCount > BIG_BATCH) context.application.suspendScreenUpdatingUntilNextSync();
+
       const touched = new Set(ops.filter((o) => o.op !== "name").map((o) => (o as { sheet: string }).sheet));
       for (const o of ops) if (o.op === "chart" && o.spec) touched.add(o.spec.dataSheet);
 
@@ -165,27 +222,45 @@ export class OfficeWorkbook implements WorkbookPort {
       for (const tables of tablesOf.values()) for (const t of tables.items) tableRanges.set(t.name, t.getRange().load("address"));
       await context.sync();
 
-      const existingNames = new Map(names.items.map((n) => [n.name, n.formula]));
+      // Excel returns =OpenUI!$C$5 where we write ='OpenUI'!$C$5: compare normalized.
+      const existingNames = new Map(names.items.map((n) => [n.name, excelRef(n.formula)]));
       const sheet = (name: string) => sheets.get(name)!;
       const rangeOf = (ref: string) => {
         const { sheet: s, address } = splitRef(ref);
         return (sheets.get(s) ?? book.worksheets.getItem(s)).getRange(address);
       };
       const smooth: { sheet: string; name: string }[] = [];
+      let pending = 0;
+      const maybeSync = async (cells: number) => {
+        pending += cells;
+        if (pending >= CELLS_PER_SYNC) {
+          pending = 0;
+          await context.sync();
+        }
+      };
 
       for (const op of ops) {
         switch (op.op) {
           case "sheet": {
             const s = sheet(op.sheet);
-            if (op.reset) this.reset(s, tablesOf.get(op.sheet)!, chartsOf.get(op.sheet)!, names.items, op.sheet);
+            if (op.reset) {
+              this.reset(s, tablesOf.get(op.sheet)!, chartsOf.get(op.sheet)!, op.sheet, existingNames, book);
+            }
             s.showGridlines = op.gridlines;
             if (op.tabColor) s.tabColor = op.tabColor;
-            if (op.reset || op.activate) s.activate();
+            // Only the UI sheet asks to be active; resetting the data sheet must not steal focus.
+            if (op.activate) s.activate();
             break;
           }
-          case "cells":
-            for (const [address, spec] of op.cells) writeCell(sheet(op.sheet).getRange(address), spec);
+          case "cells": {
+            const ws = sheet(op.sheet);
+            for (const run of groupRuns(op.cells)) {
+              if (run.rows === 1) this.writeCell(ws.getRange(run.address), run.specs[0]);
+              else this.writeRun(ws, run.address, run.specs);
+              await maybeSync(run.rows);
+            }
             break;
+          }
           case "merge":
             sheet(op.sheet).getRange(op.range).merge(false);
             break;
@@ -210,11 +285,16 @@ export class OfficeWorkbook implements WorkbookPort {
           case "table": {
             const tables = tablesOf.get(op.sheet)!;
             const existing = tables.items.find((t) => t.name === op.name);
+            const current = tableRanges.get(op.name)?.address.replace(/^.*!/, "");
             if (!op.spec) {
-              existing?.delete();
+              // Table.delete() would take the cells with it; keep them and drop the table look.
+              if (existing) {
+                existing.convertToRange();
+                if (current) sheet(op.sheet).getRange(current).clear(Excel.ClearApplyTo.formats);
+                tables.items.splice(tables.items.indexOf(existing), 1);
+              }
               break;
             }
-            const current = tableRanges.get(op.name)?.address.replace(/^.*!/, "");
             const wanted = parseRange(op.spec.range);
             if (existing && current === op.spec.range) {
               existing.style = op.spec.style;
@@ -222,7 +302,10 @@ export class OfficeWorkbook implements WorkbookPort {
               existing.resize(op.spec.range);
               existing.style = op.spec.style;
             } else {
-              existing?.delete();
+              if (existing) {
+                existing.convertToRange();
+                if (current) sheet(op.sheet).getRange(current).clear(Excel.ClearApplyTo.formats);
+              }
               const table = sheet(op.sheet).tables.add(op.spec.range, true);
               table.name = op.name;
               table.style = op.spec.style;
@@ -248,7 +331,7 @@ export class OfficeWorkbook implements WorkbookPort {
               chart.name = op.name;
             }
             const anchor = parseRange(spec.anchor);
-            chart.setPosition(`${colLetters(anchor.col)}${anchor.row + 1}`, `${colLetters(anchor.col2)}${anchor.row2 + 1}`);
+            chart.setPosition(cellAddress(anchor.col, anchor.row), cellAddress(anchor.col2, anchor.row2));
             chart.title.visible = false;
             chart.legend.visible = spec.legend;
             if (spec.legend) chart.legend.position = Excel.ChartLegendPosition.bottom;
@@ -264,14 +347,15 @@ export class OfficeWorkbook implements WorkbookPort {
           }
           case "name": {
             const had = existingNames.get(op.name);
+            const want = op.ref ? excelRef(op.ref) : null;
             if (had !== undefined) {
-              if (op.ref && had === `=${op.ref}`) break;
+              if (want && had === want) break;
               book.names.getItem(op.name).delete();
               existingNames.delete(op.name);
             }
-            if (op.ref) {
-              book.names.add(op.name, `=${op.ref}`);
-              existingNames.set(op.name, `=${op.ref}`);
+            if (want) {
+              book.names.add(op.name, want);
+              existingNames.set(op.name, want);
             }
             break;
           }
@@ -289,11 +373,32 @@ export class OfficeWorkbook implements WorkbookPort {
     });
   }
 
-  /** Wipe a sheet we own: tables, charts, names on it, merges, contents and formats. */
-  private reset(sheet: Excel.Worksheet, tables: Excel.TableCollection, charts: Excel.ChartCollection, names: Excel.NamedItem[], sheetName: string) {
+  /** Wipe a sheet we own: tables, charts, the names pointing at it, merges, contents and formats. */
+  private reset(
+    sheet: Excel.Worksheet,
+    tables: Excel.TableCollection,
+    charts: Excel.ChartCollection,
+    sheetName: string,
+    names: Map<string, string>,
+    book: Excel.Workbook,
+  ) {
     for (const t of tables.items) t.delete();
+    tables.items.length = 0;
     for (const c of charts.items) c.delete();
-    for (const n of names) if (n.formula?.startsWith(`='${sheetName.replace(/'/g, "''")}'!`)) n.delete();
+    charts.items.length = 0;
+    for (const [name, formula] of [...names]) {
+      // Names on this sheet, and names whose cells were deleted (#REF!).
+      let target: string | null = null;
+      try {
+        target = splitRef(formula).sheet;
+      } catch {
+        target = null;
+      }
+      if (target === sheetName || formula.includes("#REF!")) {
+        book.names.getItem(name).delete();
+        names.delete(name);
+      }
+    }
     const all = sheet.getRange();
     all.unmerge();
     all.dataValidation.clear();
@@ -318,94 +423,116 @@ export class OfficeWorkbook implements WorkbookPort {
     }
     return chart;
   }
+
+  /** Write one cell: format first (so the number format applies before Excel reads the value). */
+  private writeCell(range: Excel.Range, spec: CellSpec | null): void {
+    if (spec === null) {
+      range.clear(Excel.ClearApplyTo.contents);
+      range.clear(Excel.ClearApplyTo.formats);
+      return;
+    }
+    this.applyFormat(range, spec.format ?? {}, [[spec.format?.numberFormat ?? "General"]]);
+    const image = /^=IMAGE\("((?:[^"]|"")*)"/i.exec(spec.formula ?? "");
+    if (image && !this.imageFunction) {
+      // Excel before IMAGE(): a link to the picture instead.
+      const url = image[1].replace(/""/g, '"');
+      range.values = [[String(spec.value || "Image")]];
+      range.hyperlink = { address: url, textToDisplay: String(spec.value || "Image") };
+      return;
+    }
+    if (spec.formula) range.formulas = [[spec.formula]];
+    else range.values = [[cellText(spec.value)]];
+    if (spec.link) range.hyperlink = { address: spec.link, textToDisplay: String(spec.value ?? spec.link) };
+  }
+
+  /** Write a column run of cells that share one format: one format call, one 2D values array. */
+  private writeRun(ws: Excel.Worksheet, address: string, specs: (CellSpec | null)[]): void {
+    const start = parseCell(address);
+    const range = ws.getRangeByIndexes(start.row, start.col, specs.length, 1);
+    if (specs[0] === null) {
+      range.clear(Excel.ClearApplyTo.contents);
+      range.clear(Excel.ClearApplyTo.formats);
+      return;
+    }
+    const format = specs[0].format ?? {};
+    this.applyFormat(range, format, specs.map(() => [format.numberFormat ?? "General"]));
+    range.values = specs.map((s) => [cellText(s?.value)]);
+  }
+
+  private applyFormat(range: Excel.Range, f: CellFormat, numberFormat: string[][]): void {
+    // Number format before values: text that looks like a number or date stays text ("@").
+    range.numberFormat = numberFormat;
+    const fmt = range.format;
+    fmt.font.name = f.font ?? this.defaultFont;
+    fmt.font.bold = f.bold ?? false;
+    fmt.font.italic = f.italic ?? false;
+    fmt.font.strikethrough = f.strike ?? false;
+    fmt.font.underline = f.underline ? Excel.RangeUnderlineStyle.single : Excel.RangeUnderlineStyle.none;
+    fmt.font.size = f.size ?? 11;
+    fmt.font.color = f.color ?? "#000000";
+    if (f.fill) fmt.fill.color = f.fill;
+    else fmt.fill.clear();
+    fmt.horizontalAlignment = (f.hAlign ?? "General") as Excel.HorizontalAlignment;
+    fmt.verticalAlignment = (f.vAlign ?? "Bottom") as Excel.VerticalAlignment;
+    fmt.wrapText = f.wrap ?? false;
+    fmt.indentLevel = f.indent ?? 0;
+    const sides = { top: "EdgeTop", bottom: "EdgeBottom", left: "EdgeLeft", right: "EdgeRight" } as const;
+    for (const [side, index] of Object.entries(sides) as [keyof typeof sides, Excel.BorderIndex][]) {
+      const edge = f.borders?.[side];
+      const border = fmt.borders.getItem(index);
+      if (!edge) {
+        border.style = Excel.BorderLineStyle.none;
+        continue;
+      }
+      border.style = (edge.style ?? "Continuous") as Excel.BorderLineStyle;
+      border.color = edge.color;
+      border.weight = (edge.weight ?? "Thin") as Excel.BorderWeight;
+    }
+  }
+}
+
+/** A value for range.values: text that starts like a formula is stored as text. */
+function cellText(v: CellValue | undefined): string | number | boolean {
+  const value = v ?? "";
+  return typeof value === "string" && /^[=+@-]/.test(value) && value.length > 1 && !/^-\d/.test(value) ? `'${value}` : value;
 }
 
 function sameTopLeftAndWidth(a: { col: number; row: number; col2: number }, b: { col: number; row: number; col2: number }) {
   return a.col === b.col && a.row === b.row && a.col2 === b.col2;
 }
 
-function colLetters(col: number): string {
-  let s = "";
-  for (let n = col + 1; n > 0; n = Math.floor((n - 1) / 26)) s = String.fromCharCode(65 + ((n - 1) % 26)) + s;
-  return s;
-}
-
-/** Write a cell's content and set every format property (unset ones back to Excel's defaults). */
-function writeCell(range: Excel.Range, spec: CellSpec | null): void {
-  if (spec === null) {
-    range.clear(Excel.ClearApplyTo.contents);
-    range.clear(Excel.ClearApplyTo.formats);
-    return;
-  }
-  if (spec.formula) range.formulas = [[spec.formula]];
-  else {
-    const v = spec.value ?? "";
-    // Text that starts like a formula is stored as text.
-    range.values = [[typeof v === "string" && /^[=+@]/.test(v) ? `'${v}` : v]];
-  }
-  applyFormat(range, spec.format ?? {});
-  if (spec.link) range.hyperlink = { address: spec.link, textToDisplay: String(spec.value ?? spec.link) };
-}
-
-function applyFormat(range: Excel.Range, f: CellFormat): void {
-  const fmt = range.format;
-  fmt.font.bold = f.bold ?? false;
-  fmt.font.italic = f.italic ?? false;
-  fmt.font.strikethrough = f.strike ?? false;
-  fmt.font.underline = f.underline ? Excel.RangeUnderlineStyle.single : Excel.RangeUnderlineStyle.none;
-  fmt.font.size = f.size ?? 11;
-  fmt.font.color = f.color ?? "#000000";
-  if (f.font) fmt.font.name = f.font;
-  if (f.fill) fmt.fill.color = f.fill;
-  else fmt.fill.clear();
-  fmt.horizontalAlignment = (f.hAlign ?? "General") as Excel.HorizontalAlignment;
-  fmt.verticalAlignment = (f.vAlign ?? "Bottom") as Excel.VerticalAlignment;
-  fmt.wrapText = f.wrap ?? false;
-  fmt.indentLevel = f.indent ?? 0;
-  range.numberFormat = [[f.numberFormat ?? "General"]];
-  const sides = { top: "EdgeTop", bottom: "EdgeBottom", left: "EdgeLeft", right: "EdgeRight" } as const;
-  for (const [side, index] of Object.entries(sides) as [keyof typeof sides, Excel.BorderIndex][]) {
-    const edge = f.borders?.[side];
-    const border = fmt.borders.getItem(index);
-    if (!edge) {
-      border.style = Excel.BorderLineStyle.none;
-      continue;
-    }
-    border.style = (edge.style ?? "Continuous") as Excel.BorderLineStyle;
-    border.color = edge.color;
-    border.weight = (edge.weight ?? "Thin") as Excel.BorderWeight;
+/** Data validation; open-ended number and length rules use >= or <= instead of huge bounds. */
+export function validationRule(spec: ValidationSpec): Excel.DataValidationRule | null {
+  const r = spec.rule;
+  const bounded = (min?: number, max?: number): Excel.BasicDataValidation => {
+    if (min !== undefined && max !== undefined) return { formula1: min, formula2: max, operator: Excel.DataValidationOperator.between };
+    if (min !== undefined) return { formula1: min, operator: Excel.DataValidationOperator.greaterThanOrEqualTo };
+    if (max !== undefined) return { formula1: max, operator: Excel.DataValidationOperator.lessThanOrEqualTo };
+    // Any number: a rule with no bound still rejects text.
+    return { formula1: -1e15, operator: Excel.DataValidationOperator.greaterThanOrEqualTo };
+  };
+  switch (r.kind) {
+    case "list":
+      return { list: { inCellDropDown: true, source: r.source } };
+    case "decimal":
+      return { decimal: bounded(r.min, r.max) };
+    case "wholeNumber":
+      return { wholeNumber: bounded(r.min, r.max) };
+    case "textLength":
+      return r.min === undefined && r.max === undefined ? null : { textLength: bounded(r.min, r.max) };
+    case "date":
+      return { date: { formula1: "1900-01-01", operator: Excel.DataValidationOperator.greaterThan } };
+    case "custom":
+      return { custom: { formula: r.formula } };
   }
 }
 
 function writeValidation(range: Excel.Range, spec: ValidationSpec | null): void {
   range.dataValidation.clear();
   if (!spec) return;
-  const r = spec.rule;
-  const between = (min?: number, max?: number) => ({
-    formula1: min ?? -UNBOUNDED,
-    formula2: max ?? UNBOUNDED,
-    operator: Excel.DataValidationOperator.between,
-  });
-  switch (r.kind) {
-    case "list":
-      range.dataValidation.rule = { list: { inCellDropDown: true, source: r.source } };
-      break;
-    case "decimal":
-      range.dataValidation.rule = { decimal: between(r.min, r.max) };
-      break;
-    case "wholeNumber":
-      range.dataValidation.rule = { wholeNumber: between(r.min, r.max) };
-      break;
-    case "textLength":
-      range.dataValidation.rule = { textLength: between(r.min ?? 0, r.max) };
-      break;
-    case "date":
-      range.dataValidation.rule = { date: { formula1: "1900-01-01", operator: Excel.DataValidationOperator.greaterThan } };
-      break;
-    case "custom":
-      range.dataValidation.rule = { custom: { formula: r.formula } };
-      break;
-  }
+  const rule = validationRule(spec);
+  if (!rule) return;
+  range.dataValidation.rule = rule;
   range.dataValidation.ignoreBlanks = true;
   if (spec.prompt) range.dataValidation.prompt = { showPrompt: true, message: spec.prompt.slice(0, 255), title: "" };
   if (spec.error) {
