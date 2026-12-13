@@ -1,6 +1,6 @@
 # OpenUI for Excel
 
-Demo video: coming soon.
+Demo video (1 min): https://youtu.be/6jox1m4VzxQ
 
 An Excel add-in where a model's OpenUI Lang answer builds itself as a native, live spreadsheet while it streams: real tables, real charts, named state cells with data validation, and Excel formulas that keep working after the add-in closes.
 
