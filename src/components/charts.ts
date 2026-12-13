@@ -34,6 +34,13 @@ function categoryChart(
 ): number {
   if (!series.length && !labels.length) return 0;
   const { canvas } = scope;
+  // No values yet (a query still running, a stream still arriving): keep the chart's rows but
+  // add no chart, so Excel does not draw an empty one with "Series1" legends meanwhile.
+  if (!series.some((s) => s.values.some((v) => v !== null))) {
+    for (let r = box.row; r < box.row + rows; r++) canvas.rowHeight(r, 20);
+    canvas.maxCol = Math.max(canvas.maxCol, box.col + box.width - 1);
+    return rows;
+  }
   const count = Math.max(labels.length, ...series.map((s) => s.values.length));
   const block: CellValue[][] = [
     ["", ...series.map((s, i) => s.name || `Series ${i + 1}`)],
@@ -122,13 +129,19 @@ export const ScatterChart: SheetPainter = (node, box, scope) => {
     }));
   if (!sets.length) return 0;
   const { canvas } = scope;
+  const rows = 15;
+  if (!sets.some((s) => s.points.length)) {
+    // No points yet: keep the rows, add no chart (see categoryChart).
+    for (let r = box.row; r < box.row + rows; r++) canvas.rowHeight(r, 20);
+    canvas.maxCol = Math.max(canvas.maxCol, box.col + box.width - 1);
+    return rows;
+  }
   const count = Math.max(0, ...sets.map((s) => s.points.length));
   const block: CellValue[][] = [
     sets.flatMap((s) => [`${s.name} x`, `${s.name} y`]),
     ...Array.from({ length: count }, (_, i) => sets.flatMap((s) => [s.points[i]?.x ?? null, s.points[i]?.y ?? null])),
   ];
   const data = canvas.dataBlock(scope.key, node.statementId ?? "ScatterChart", block);
-  const rows = 15;
   const anchor = { col: box.col, row: box.row, col2: box.col + box.width - 1, row2: box.row + rows - 1 };
   const col = (i: number) => ({ col: data.col + i, row: data.row + 1, col2: data.col + i, row2: data.row + Math.max(1, sets[Math.floor(i / 2)].points.length) });
   canvas.chart(canvas.uniqueName(node.statementId ?? scope.key, "chart_"), {

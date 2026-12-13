@@ -18,7 +18,7 @@
  */
 import { cellAddress, excelRef, parseCell, parseRange } from "../sheet/address";
 import { excelValue } from "../sheet/coercion";
-import { BYTE_BUDGET, estimateBytes, groupRuns, sliceRuns } from "./slices";
+import { BYTE_BUDGET, estimateBytes, groupRuns, rangeBorders, sliceRuns } from "./slices";
 import type {
   CellEdit,
   CellFormat,
@@ -551,10 +551,8 @@ export class OfficeWorkbook implements WorkbookPort {
     fmt.verticalAlignment = (f.vAlign ?? "Bottom") as Excel.VerticalAlignment;
     fmt.wrapText = f.wrap ?? false;
     fmt.indentLevel = f.indent ?? 0;
-    const sides = { top: "EdgeTop", bottom: "EdgeBottom", left: "EdgeLeft", right: "EdgeRight" } as const;
-    for (const [side, index] of Object.entries(sides) as [keyof typeof sides, Excel.BorderIndex][]) {
-      const edge = f.borders?.[side];
-      const border = fmt.borders.getItem(index);
+    for (const [index, edge] of rangeBorders(f, numberFormat.length)) {
+      const border = fmt.borders.getItem(index as Excel.BorderIndex);
       if (!edge) {
         border.style = Excel.BorderLineStyle.none;
         continue;

@@ -7,7 +7,7 @@
  * so a run costs one set of format calls plus its values, not one set per cell.
  */
 import { parseCell } from "../sheet/address";
-import type { CellSpec } from "../sheet/types";
+import type { BorderEdge, CellFormat, CellSpec } from "../sheet/types";
 
 /** Bytes per request we aim to stay under (a third of Excel on the web's 5 MB limit). */
 export const BYTE_BUDGET = 1_500_000;
@@ -25,10 +25,12 @@ export interface Run {
 
 /**
  * Group cell writes into vertical runs. Formulas and links are written one cell at a time;
- * runs stop at MAX_RUN_ROWS.
+ * runs stop at MAX_RUN_ROWS. Cells with a top or bottom border are written one at a time too:
+ * on a range of several rows Excel's EdgeTop and EdgeBottom are only the outer edges.
  */
 export function groupRuns(cells: CellWrite[]): Run[] {
-  const key = (spec: CellSpec | null) => (spec === null ? "clear" : spec.formula || spec.link ? null : JSON.stringify(spec.format ?? {}));
+  const key = (spec: CellSpec | null) =>
+    spec === null ? "clear" : spec.formula || spec.link || spec.format?.borders?.top || spec.format?.borders?.bottom ? null : JSON.stringify(spec.format ?? {});
   const sorted = [...cells].sort((a, b) => {
     const [x, y] = [parseCell(a[0]), parseCell(b[0])];
     return x.col - y.col || x.row - y.row;
@@ -48,13 +50,35 @@ export function groupRuns(cells: CellWrite[]): Run[] {
   return runs.map(({ address, rows, specs }) => ({ address, rows, specs }));
 }
 
+export type BorderIndexName = "EdgeTop" | "EdgeBottom" | "EdgeLeft" | "EdgeRight" | "InsideHorizontal";
+
+/**
+ * The borders the Office port sets on a range of `rows` cells in one column that share `format`
+ * (null: no line). Excel applies EdgeTop to the first cell, EdgeBottom to the last, EdgeLeft and
+ * EdgeRight to every cell, and InsideHorizontal to the lines between the cells. A run never has
+ * top or bottom borders (see groupRuns), so the lines inside it are cleared: an old card's bottom
+ * edge inside a run that now sits within the card would stay otherwise.
+ */
+export function rangeBorders(format: CellFormat, rows: number): [BorderIndexName, BorderEdge | null][] {
+  const b = format.borders ?? {};
+  const settings: [BorderIndexName, BorderEdge | null][] = [
+    ["EdgeTop", b.top ?? null],
+    ["EdgeBottom", b.bottom ?? null],
+    ["EdgeLeft", b.left ?? null],
+    ["EdgeRight", b.right ?? null],
+  ];
+  if (rows > 1) settings.push(["InsideHorizontal", null]);
+  return settings;
+}
+
 /** Property sets for one range's format (font, fill, alignment, four borders). */
-function formatActions(spec: CellSpec | null): number {
+function formatActions(spec: CellSpec | null, rows: number): number {
   if (spec === null) return 3;
   const borders = spec.format?.borders ?? {};
   const sides = ["top", "bottom", "left", "right"] as const;
   // getItem + style for every side, plus color and weight for the sides that have an edge.
-  const borderActions = sides.reduce((n, side) => n + (borders[side] ? 4 : 2), 0);
+  // A run of several rows also clears its inside lines (getItem + style).
+  const borderActions = sides.reduce((n, side) => n + (borders[side] ? 4 : 2), 0) + (rows > 1 ? 2 : 0);
   return 1 /* range */ + 1 /* numberFormat */ + 7 /* font */ + 1 /* fill */ + 4 /* alignment, wrap, indent */ + borderActions + 2 /* values, link */;
 }
 
@@ -66,7 +90,7 @@ export function estimateBytes(run: Run): number {
     const text = spec?.formula ?? (spec?.value == null ? "" : String(spec.value));
     payload += text.length * 1.2 + 16 + (spec?.format?.numberFormat?.length ?? 7) + (spec?.link?.length ?? 0);
   }
-  return formatActions(first) * ACTION_BYTES + payload;
+  return formatActions(first, run.rows) * ACTION_BYTES + payload;
 }
 
 /** A run over the budget split in halves until each part fits (or is one cell). */

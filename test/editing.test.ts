@@ -52,6 +52,20 @@ describe("follow-up edits", () => {
       { op: "table", sheet: "OpenUI", name: "tbl_ordersTable", spec: { range: "B41:E53", style: "TableStyleMedium7" } },
     ]);
   });
+
+  it("a follow-up that grows the table leaves no stale borders", async () => {
+    const workbook = new FakeWorkbook();
+    const session = new Session(workbook, {}, createDemoTools(1));
+    await session.replay(demo("planner"), { chunkSize: 400, delayMs: 0 });
+    await settle(session.renderer!);
+    await session.replayEdit(patch, { chunkSize: 400, delayMs: 0 });
+    await settle(session.renderer!);
+    // The same program drawn from scratch.
+    const fresh = await mount(patched(demo("planner"), patch, false));
+    const borders = (cells: Map<string, { format?: { borders?: object } }>) =>
+      Object.fromEntries([...cells].map(([a, c]) => [a, c.format?.borders ?? {}]).filter(([, b]) => Object.keys(b as object).length));
+    expect(borders(workbook.sheet("OpenUI").cells)).toEqual(borders(fresh.sheet().cells));
+  });
 });
 
 describe("unknown components and broken references", () => {

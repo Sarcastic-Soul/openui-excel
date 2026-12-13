@@ -109,6 +109,26 @@ describe("button cells", () => {
   });
 });
 
+describe("borders", () => {
+  it("a line inside a rewritten column run is cleared, as Excel draws it", async () => {
+    const edge = { color: "#D0D7DE" };
+    const workbook = new FakeWorkbook();
+    const col = (rows: number, bottomAt: number | null): [string, CellSpec][] =>
+      Array.from({ length: rows }, (_, i) => [`I${42 + i}`, { format: { borders: { right: edge, ...(42 + i === bottomAt ? { bottom: edge } : {}) } } }]);
+    await workbook.apply([{ op: "sheet", sheet: "OpenUI", gridlines: false }, { op: "cells", sheet: "OpenUI", cells: col(7, 48) }]);
+    expect(workbook.sheet("OpenUI").cells.get("I48")?.format?.borders?.bottom).toEqual(edge);
+    // The card grew: I48 is now inside it, one run I42:I54 with only a right edge.
+    await workbook.apply([{ op: "cells", sheet: "OpenUI", cells: col(13, null) }]);
+    for (let r = 42; r <= 54; r++) expect(workbook.sheet("OpenUI").cells.get(`I${r}`)?.format?.borders, `I${r}`).toEqual({ right: edge });
+  });
+
+  it("cells with a top or bottom border are not grouped into a run", () => {
+    const edge = { color: "#000000" };
+    const runs = groupRuns(["B2", "B3", "B4"].map((a): [string, CellSpec] => [a, { format: { borders: { bottom: edge } } }]));
+    expect(runs.map((r) => r.rows)).toEqual([1, 1, 1]);
+  });
+});
+
 describe("batching for Excel on the web", () => {
   it("writes a column of same-format cells as one range", () => {
     const cells: [string, { value: number; format: { numberFormat: string } }][] = [];

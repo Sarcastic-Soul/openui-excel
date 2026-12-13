@@ -73,6 +73,7 @@ It has two implementations: `OfficeWorkbook` (Office.js) and `FakeWorkbook` (in 
 - While a batch is being written, events are off, so a value typed then fires no edit. After each batch the port reads the input cells back and reports what changed (a value typed mid-batch is not lost).
 - Error text (`#N/A`, `#REF!`...), comma decimals (`1,5`) and text starting with `=` are converted too; they also get `@`, and a text cell never gets the leading apostrophe (it would show).
 - A cell holds at most 32,767 characters; longer text is cut with `…`.
+- The port writes a column of same-format cells as one range, and on a range Excel's top and bottom borders are only its outer edges. The fake writes the same runs with the same border rules, so a line left inside a run (an old card edge after a table grows) shows up in tests. The port clears the lines inside each run, and cells with a top or bottom border are written one by one.
 
 All tests run against the fake.
 
@@ -81,7 +82,7 @@ All tests run against the fake.
 - **Language behavior comes from `@openuidev/lang-core` 1.3.0.** `createRendererRuntime` parses, evaluates, holds state, runs `@` functions, actions, `Query` and `Mutation`. The sheet renderer is driven exactly like lang-core's headless driver: render, commit, re-render on store changes.
 - **Paint, diff, apply.** Each render paints the whole answer into a workbook model (cells, merges, tables, charts, validations, checkboxes, names), diffs it against what Excel already has, and sends only the changes as one batch. While a stream is coming in, renders are coalesced: replaying the ~2,500-character planner at the default speed takes 61 batches against the in-memory workbook and 46 when each batch takes 80 ms (the budget answer, whose statements arrive in bigger pieces: 28 and 25).
 - **Stable layout.** Every element gets a range from a fixed 8-column grid (columns B to I). Columns A and J are margins; the `$variable` panel starts at K. A cell keeps its address as more of the answer streams in. Chart data and dropdown lists go to a second sheet, `OpenUI Data`, in column bands that stay put.
-- **State in the workbook.** A `$variable` bound to an input is a named cell (`state_<name>`) styled with Excel's own *Input* cell style. Unbound `$variables` get a named cell in the state panel. Form fields without a binding get `form_<form>_<field>`. User edits go to `view.setFieldValue` / `resolveStateField` like react-lang's hooks; the runtime re-evaluates and the changed cells are rewritten.
+- **State in the workbook.** A `$variable` bound to an input is a named cell (`state_<name>`) styled with Excel's own *Input* cell style. Unbound `$variables` get a named cell in the state panel (in the Input style once the answer is complete, since an input bound to the variable may still be streaming in). Form fields without a binding get `form_<form>_<field>`. User edits go to `view.setFieldValue` / `resolveStateField` like react-lang's hooks; the runtime re-evaluates and the changed cells are rewritten.
 - **Buttons.** A button is a styled cell. A single mouse click on it (`worksheet.onSingleClicked`, ExcelApi 1.10) runs `triggerAction` with the form name, like react-ui. Keyboard moves never press a button. A double click counts once. On Excel without click events, selecting the cell presses it, and the selection then moves to column A of the same row (no scroll jump) so the button can be pressed again. Buttons and inputs do nothing while the answer is still streaming, as in react-ui.
 - **Follow-ups edit in place.** A follow-up (a `@ToAssistant` button's "Send to model", or Generate with "Edit the current sheet") asks the model in lang-core's edit mode: it answers with only the statements that change. `mergeStatements` folds them into the program and the same renderer draws the result, so only the changed cells are written and typed values stay. **Follow-up** in the task pane replays a saved edit (`demo/patches/planner.oui`) without a model call.
 - **Big answers.** Each batch is one `Excel.run`. The port estimates each write's request size (about 110 bytes per property set plus the text) and syncs before a slice passes 1.5 MB, well under Excel on the web's 5 MB limit; a run of huge cells is split until it fits (`src/office/slices.ts`). A column of cells with the same format is written as one range, at most 500 rows. In batches over 200 cells, screen updating is suspended for each write slice. Events are turned back on in a request of their own, even when a batch fails.
@@ -125,7 +126,7 @@ All 82 components of `openuiLibrary` from `@openuidev/react-ui` 0.20.3. The prop
 | Separator | Thin bottom border across the box. |
 | Table, Col | A real Excel table (`TableStyleMedium7`), header plus rows, number formats for number columns, columns grown to fit like AutoFit. Tags become colored cells, buttons become clickable cells. Shows "Loading…" while its query runs. |
 | EditableTable | Excel table with per-column validation (list for `select`, decimal for `number`, date format, URL rule). Edited cells turn yellow; "Save changes" writes the form field and fires the action; "Reset" drops edits. |
-| BarChart, HorizontalBarChart | Column / bar chart, clustered or stacked. |
+| BarChart, HorizontalBarChart | Column / bar chart, clustered or stacked. Any chart is added once a series has a value (its rows are kept free until then), so Excel never shows an empty chart while a query runs. |
 | LineChart, AreaChart | Line (smooth for `natural`) and area charts. `step` draws straight lines (Excel has no step line). |
 | RadarChart | Radar chart. |
 | PieChart, RadialChart | Pie, or doughnut for `donut` and RadialChart. `semiCircular` draws a full pie. |
@@ -172,12 +173,12 @@ Number rules with no bounds are custom rules (`=ISNUMBER(B5)`), not made-up limi
 | Level 2 (interactions.json), run through the sheet renderer: typing into cells, clicking button cells | 12 / 12 |
 | Streaming equals one render, at sheet level (every fixture, 7-character chunks) | 58 / 58 |
 | All 82 components draw without errors, with the expected Excel object | 50 cases cover 82 / 82 |
-| Demo programs: state edits, dropdowns, buttons, tabs, mutation, form rules, streaming | 15 |
-| Excel behaviors in the fake (coercion, names, active sheet, clicks, merged buttons, edits during a batch, tables, request size, cell limit, data sheet, IMAGE) | 21 |
-| Follow-up edits in place, placeholders, links, number formats | 7 |
+| Demo programs: state edits, dropdowns, buttons, tabs, mutation, form rules, streaming | 17 |
+| Excel behaviors in the fake (coercion, names, active sheet, clicks, merged buttons, edits during a batch, tables, range borders, request size, cell limit, data sheet, IMAGE) | 23 |
+| Follow-up edits in place (no stale borders), placeholders, links, number formats | 8 |
 | Library spec identical to react-ui 0.20.3, addresses, diff, fake, formula rules | 7 |
 | xlsx export read back by exceljs; LibreOffice recalculation matches the runtime | 2 |
-| **`npm test` total** | **347 passed** |
+| **`npm test` total** | **352 passed** |
 | Browser preview end to end (`npm run e2e`, Playwright) | 12 / 12 |
 | Manifest (`npm run validate:manifest`, Microsoft's validator) | valid |
 
@@ -211,7 +212,7 @@ The xlsx test recalculates with LibreOffice when `soffice` is installed and is s
 
 ## Run it inside Excel (needs your Microsoft account)
 
-I could not sign in to Excel, so the Office.js side is type-checked against `@types/office-js` but has not run in real Excel yet. Steps for Excel on the web:
+Verified on 2026-12-13: `OfficeWorkbook` ran in real Excel on the web and every item of the checklist below passed. Steps for Excel on the web:
 
 1. `npm install`, then `npx office-addin-dev-certs install`. This creates a local certificate authority and a `localhost` certificate in `~/.office-addin-dev-certs/`. On Linux, also make your browser trust it: open `https://localhost:5305/taskpane.html` after step 2 and accept the certificate, or import `~/.office-addin-dev-certs/ca.crt` in the browser's certificate settings (Authorities).
 2. `npm run dev`. With the certificates present it serves `https://localhost:5305`.
@@ -220,19 +221,25 @@ I could not sign in to Excel, so the Office.js side is type-checked against `@ty
 5. **Home > Add-ins > More Settings** (on some accounts: **Home > Add-ins > Advanced**, or **Insert > Add-ins > Upload My Add-in**), choose **Upload My Add-in**, **Browse**, pick `manifest.xml` from this folder, **Upload**.
 6. An **OpenUI** button appears on the Home tab. Click it to open the task pane.
 
+If the pane does not load:
+
+- Newer Chrome checks Local Network Access, so it may block the task pane frame from `https://localhost` (Excel shows "Add-in Error") or ask for permission first. Allow local network access for `excel.cloud.microsoft` (the site's permission settings), or use Edge or Brave.
+- Brave and Chrome on Linux keep their own list of trusted certificates. Import `~/.office-addin-dev-certs/ca.crt` under **Settings > Privacy and security > Manage certificates > Local certificates > Trusted Certificates**.
+- After a failed load, a sideloaded add-in can disappear from the ribbon. Upload `manifest.xml` again (step 5).
+
 Checklist once it is open:
 
-- [ ] Replay "Sales planner": two sheets appear, `OpenUI` (green tab) and `OpenUI Data`.
-- [ ] The name box shows `state_units` on the Units cell; Formulas > Name Manager lists the `state_` names.
-- [ ] Typing 200 in Units changes both totals; the total cell's formula reads `="$"&(state_units*state_price)`.
-- [ ] The Region cell has a dropdown; picking North redraws the chart (a real Excel chart you can select) and the table (a real Excel table).
-- [ ] The `OpenUI` sheet is the active one after the first replay.
-- [ ] Clicking "Explain this plan" adds an event in the task pane; moving onto it with the arrow keys does not.
-- [ ] Text that only looks like a number or date (Excel would turn `12%` into 0.12 and `2024-01-05` into a serial) shows as written: such cells have the `@` (Text) number format.
-- [ ] Press **Follow-up** after "Sales planner": no sheet reset, only the changed parts redraw.
-- [ ] Replay "Signup form": the Topics cells are real checkboxes (Excel builds with cell checkboxes) and toggling one works.
-- [ ] Close the task pane and change `state_price`: the totals still recalculate.
-- [ ] If anything fails, the task pane console (F12 in the browser) shows the batch that failed; the add-in applies a failed batch again op by op and skips the op that Excel refused.
+- [x] Replay "Sales planner": two sheets appear, `OpenUI` (green tab) and `OpenUI Data`.
+- [x] The name box shows `state_units` on the Units cell; Formulas > Name Manager lists the `state_` names.
+- [x] Typing 200 in Units changes both totals; the total cell's formula reads `="$"&(state_units*state_price)`.
+- [x] The Region cell has a dropdown; picking North redraws the chart (a real Excel chart you can select) and the table (a real Excel table).
+- [x] The `OpenUI` sheet is the active one after the first replay.
+- [x] Clicking "Explain this plan" adds an event in the task pane; moving onto it with the arrow keys does not.
+- [x] Text that only looks like a number or date (Excel would turn `12%` into 0.12 and `2024-01-05` into a serial) shows as written: such cells have the `@` (Text) number format.
+- [x] Press **Follow-up** after "Sales planner": no sheet reset, only the changed parts redraw.
+- [x] Replay "Signup form": the Topics cells are real checkboxes (Excel builds with cell checkboxes) and toggling one works.
+- [x] Close the task pane and change `state_price`: the formula cells still recalculate (Monthly revenue, and Margin after the follow-up). Plan total waits for the add-in: it reads `$months`, a dropdown that shows labels, so it is a value, not a formula.
+- If anything fails, the task pane console (F12 in the browser) shows the batch that failed; the add-in applies a failed batch again op by op and skips the op that Excel refused.
 
 The sideloaded manifest is stored in the browser's local storage; repeat step 5 after clearing site data.
 

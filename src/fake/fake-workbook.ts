@@ -21,13 +21,19 @@
  * - while a batch is being written, events are off: a value the user types then fires no edit
  *   event. Like the Office port, the fake then reads the watched input cells back after the
  *   batch and reports values that differ from what it wrote;
- * - a cell takes at most 32,767 characters.
+ * - a cell takes at most 32,767 characters;
+ * - cells are written in the Office port's runs (one column, same format), and borders follow
+ *   Excel's rules for a range: EdgeTop and EdgeBottom are only its outer lines, so a line inside
+ *   the range changes only when InsideHorizontal is set.
  */
 import { cellAddress, excelRef, inRange, parseCell, parseRange, type RangeRef } from "../sheet/address";
 import { emptySheet, type SheetContent, type WorkbookModel } from "../sheet/model";
 import { coerceLikeExcel, excelCoerces, MAX_CELL_TEXT } from "../sheet/coercion";
+import { groupRuns, rangeBorders, type BorderIndexName } from "../office/slices";
 import type {
+  BorderEdge,
   CellEdit,
+  CellFormat,
   CellSelection,
   CellSpec,
   CellValue,
@@ -262,9 +268,16 @@ export class FakeWorkbook implements WorkbookPort {
     const s = this.sheet(op.sheet);
     switch (op.op) {
       case "cells":
-        for (const [address, spec] of op.cells) {
-          this.writeCell(s, address, spec);
-          this.written.set(`${op.sheet}!${address}`, s.cells.get(address)?.value);
+        // Written in the same runs as the Office port, with Excel's border rules for a range.
+        for (const run of groupRuns(op.cells)) {
+          const start = parseCell(run.address);
+          const addresses = run.specs.map((_, i) => cellAddress(start.col, start.row + i));
+          const borders = run.specs[0] ? excelRangeBorders(addresses.map((a) => s.cells.get(a)?.format?.borders), rangeBorders(run.specs[0].format ?? {}, run.rows)) : [];
+          run.specs.forEach((spec, i) => {
+            const address = addresses[i];
+            this.writeCell(s, address, spec && withBorders(spec, borders[i]));
+            this.written.set(`${op.sheet}!${address}`, s.cells.get(address)?.value);
+          });
         }
         return;
       case "merge": {
@@ -370,6 +383,45 @@ export class FakeWorkbook implements WorkbookPort {
       s.cells.set(address, { ...spec, value: coerceLikeExcel(spec.value) });
     } else s.cells.set(address, spec);
   }
+}
+
+type Borders = NonNullable<CellFormat["borders"]>;
+
+/**
+ * The borders each cell of a one-column range ends up with when Excel sets `settings` on the
+ * range: EdgeTop on the first cell, EdgeBottom on the last, EdgeLeft and EdgeRight on all, and
+ * InsideHorizontal on the lines between cells. A line the settings do not name keeps its old
+ * value, so an old bottom border inside the range stays unless InsideHorizontal is set.
+ */
+export function excelRangeBorders(old: (Borders | undefined)[], settings: [BorderIndexName, BorderEdge | null][]): Borders[] {
+  const out = old.map((b) => ({ ...b }));
+  const set = (cell: Borders, side: keyof Borders, edge: BorderEdge | null) => {
+    if (edge) cell[side] = edge;
+    else delete cell[side];
+  };
+  const last = out.length - 1;
+  for (const [index, edge] of settings) {
+    out.forEach((cell, i) => {
+      if (index === "EdgeLeft") set(cell, "left", edge);
+      if (index === "EdgeRight") set(cell, "right", edge);
+      if (index === "EdgeTop" && i === 0) set(cell, "top", edge);
+      if (index === "EdgeBottom" && i === last) set(cell, "bottom", edge);
+      if (index === "InsideHorizontal") {
+        if (i > 0) set(cell, "top", edge);
+        if (i < last) set(cell, "bottom", edge);
+      }
+    });
+  }
+  return out;
+}
+
+/** The spec as written, with the borders Excel really drew (the spec itself when they match). */
+function withBorders(spec: CellSpec, borders: Borders | undefined): CellSpec {
+  if (!borders) return spec;
+  const wanted = spec.format?.borders ?? {};
+  const sides = ["top", "bottom", "left", "right"] as const;
+  if (sides.every((side) => JSON.stringify(wanted[side]) === JSON.stringify(borders[side]))) return spec;
+  return { ...spec, format: { ...spec.format, borders } };
 }
 
 function cellsOfRange(range: string): string[] {

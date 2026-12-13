@@ -31,7 +31,10 @@ export function paintStatePanel(pass: RenderPass, col: number, keys: string[]): 
       canvas.cell(col + 1, row, { formula: `=${name}`, value: shown ?? null, format: { italic: true, color: theme.muted, hAlign: "Left" } });
       return;
     }
-    const address = canvas.cell(col + 1, row, { value: cellValue(value), format: { ...inputCell, hAlign: "Left" } });
+    // While streaming, an input bound to this variable may still be on its way, so the cell gets
+    // the Input style only once the answer is complete (it takes no edits before that anyway).
+    const format = view.isStreaming ? { color: theme.muted, hAlign: "Left" as const } : { ...inputCell, hAlign: "Left" as const };
+    const address = canvas.cell(col + 1, row, { value: cellValue(value), format });
     canvas.name(name, address);
     canvas.control({
       address,

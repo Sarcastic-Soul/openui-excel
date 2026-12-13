@@ -159,6 +159,33 @@ describe("streaming", () => {
     expect(t.events.length).toBe(before);
   });
 
+  it("adds a chart only once a series has values (no empty chart with Series1 legends)", async () => {
+    const empty = await mount('root = Stack([BarChart(["Jan", "Feb"], [Series("Revenue", []), Series("Target", [])]), TextContent("below")])');
+    expect(empty.sheet().charts.size).toBe(0);
+    const full = await mount('root = Stack([BarChart(["Jan", "Feb"], [Series("Revenue", [1, 2]), Series("Target", [3, 4])]), TextContent("below")])');
+    expect(full.sheet().charts.size).toBe(1);
+    // The rows stay reserved, so what is under the chart does not move when the data arrives.
+    expect(empty.workbook.find("below", "OpenUI")).toBe(full.workbook.find("below", "OpenUI"));
+    // Streaming the planner: its query is still running at first, yet no chart is ever empty.
+    const t = await mount(demo("planner"), { stream: 60 });
+    const charts = t.workbook.batches.flat().flatMap((op) => (op.op === "chart" && op.spec ? [op.spec] : []));
+    expect(charts.length).toBeGreaterThan(0);
+    for (const spec of charts) expect(spec.cache.series.some((s) => s.values.some((v) => v !== null))).toBe(true);
+  });
+
+  it("no cell gets the Input style while streaming unless it is an input", async () => {
+    const t = await mount(demo("planner"), { stream: 60 });
+    const final = new Set([...t.sheet().cells].filter(([, c]) => c.format?.fill === "#FFCC99").map(([a]) => a));
+    const ever = new Set(
+      t.workbook.batches.flat().flatMap((op) => (op.op === "cells" && op.sheet === "OpenUI" ? op.cells.filter(([, c]) => c?.format?.fill === "#FFCC99").map(([a]) => a) : [])),
+    );
+    expect(final.size).toBeGreaterThan(0);
+    expect([...ever].filter((a) => !final.has(a))).toEqual([]);
+    // A variable no input binds still gets an Input-style cell in the state panel at the end.
+    const s = await mount('$n = 3\nroot = Stack([TextContent("n is " + $n)])', { stream: 5 });
+    expect(s.sheet().cells.get(s.named("state_n"))?.format?.fill).toBe("#FFCC99");
+  });
+
   it("an incomplete program draws what it can and never throws", async () => {
     const text = demo("showcase");
     for (const cut of [40, 300, 900, 1500, text.length - 5]) {
